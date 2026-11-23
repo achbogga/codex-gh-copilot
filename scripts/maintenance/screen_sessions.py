@@ -328,6 +328,13 @@ def launch_arguments(target, config, continuation=None):
     return result
 
 
+def refresh_screen_shortcuts(target):
+    # Screen servers outlive Codex reloads and do not reread ~/.screenrc.
+    # Refresh only our prefix binding, without sending application input.
+    snippet = Path(__file__).with_name('screen-cxf-shortcuts.conf')
+    command(['screen', '-S', target['screen'], '-X', 'source', str(snippet)])
+
+
 def continuation_policy(before, interrupted, continuation):
     if before and before['status'] == 'active' and interrupted:
         return None, continuation
@@ -399,6 +406,7 @@ def reload_target(target, config, state, drain_seconds=45, continuation=None):
                 break
     if busy(text) or pending_input(text) or not alive(target):
         raise RuntimeError('Native turn did not reach a safe quit point; reload deferred.')
+    refresh_screen_shortcuts(target)
     # A saved active status does not prove that any work is running. Only
     # restore a goal we actually interrupted; otherwise make the idle state
     # explicit through native control before the old writer exits.

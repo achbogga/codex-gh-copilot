@@ -17,6 +17,9 @@ class ScreenSessionTests(unittest.TestCase):
         patcher = patch.object(sessions, 'live_view', side_effect=lambda target, state: sessions.capture(target, state))
         patcher.start()
         self.addCleanup(patcher.stop)
+        shortcut_patcher = patch.object(sessions, 'refresh_screen_shortcuts')
+        self.shortcut_refresh = shortcut_patcher.start()
+        self.addCleanup(shortcut_patcher.stop)
 
     def test_pending_questions_and_queued_inputs_prevent_reload_even_with_empty_composer(self):
         for pending in ('Queued follow-up inputs', '? 1 question'):
@@ -47,6 +50,8 @@ class ScreenSessionTests(unittest.TestCase):
                 self.assertEqual([call.args[1] for call in stuff.call_args_list], ['\x1b[B', '\r'])
                 self.assertEqual(enter.call_count, 2)
                 self.assertEqual(result['work_policy'], 'restore-idle')
+                self.shortcut_refresh.assert_called_once_with(target)
+                self.shortcut_refresh.reset_mock()
 
     def test_idle_active_goal_is_natively_paused_and_not_restarted(self):
         target = self.target()

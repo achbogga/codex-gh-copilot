@@ -38,8 +38,14 @@ class ScreenInputTests(unittest.TestCase):
                 while not ready.exists() and time.monotonic() < deadline:
                     time.sleep(.05)
                 self.assertTrue(ready.exists())
-                snippet = Path(__file__).with_name('screen-cxf-shortcuts.conf')
-                screen_sessions.command(['screen', '-S', name, '-X', 'source', str(snippet)])
+                # Simulate a server created before ~/.screenrc gained the
+                # shortcut. Reloading its application does not refresh keys.
+                screen_sessions.command(['screen', '-S', name, '-X', 'bind', '/'])
+                with screen_sessions.screen_attachment(target) as (keyboard, drain):
+                    os.write(keyboard, b'\x01/')
+                    drain(.2)
+                self.assertEqual(output.read_bytes(), b'')
+                screen_sessions.refresh_screen_shortcuts(target)
                 with screen_sessions.screen_attachment(target) as (keyboard, drain):
                     os.write(keyboard, b'/\x1f\x01/')
                     drain(.3)

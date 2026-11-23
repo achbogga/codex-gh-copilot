@@ -1,0 +1,27 @@
+{
+  "validated_at": "2026-11-23T16:41:53.604478+00:00",
+  "screen": "story",
+  "cause": "The long-running Screen server had not loaded the Ctrl+A then / binding added to .screenrc; restarting Codex inside Screen does not reload its key table.",
+  "repair": "Source the existing prefix binding in the live story Screen; refresh the same snippet before future verified session reloads.",
+  "live_validation": {
+    "prefix_failed_before_repair": true,
+    "side_to_main_passed": true,
+    "main_to_side_passed": true,
+    "original_side_view_restored": true,
+    "native_process_unchanged": true,
+    "main_goal_state_and_usage_unchanged": true,
+    "drafts_submitted_or_deleted": false,
+    "other_user_sessions_modified": false,
+    "native_restart_performed": false
+  },
+  "regressions": {
+    "screen_session_checks_passed": 29,
+    "native_screen_input_checks_passed": 3,
+    "total": 32,
+    "failed": 0,
+    "old_server_missing_binding_reproduced_without_model_inference": true,
+    "plain_slash_and_direct_control_input_preserved": true,
+    "scrollback_search_and_long_unicode_input_preserved": true
+  },
+  "private_captures_and_session_inventory_outside_repository": true
+}
