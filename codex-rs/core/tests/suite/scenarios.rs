@@ -161,6 +161,9 @@ mod restored_history_prewarm;
 #[path = "scenarios_retained_tool_outputs.rs"]
 mod retained_tool_outputs;
 
+#[path = "scenarios_encrypted_hooks.rs"]
+mod encrypted_hooks;
+
 #[path = "scenarios_exec_tools.rs"]
 mod exec_tools;
 #[path = "scenarios_incremental_tools.rs"]
@@ -2387,6 +2390,7 @@ async fn multi_agent_catalog_parameters(
     let test = test_codex()
         .with_config(move |config| {
             configure_scenario_catalog(config);
+            config.multi_agent_v2.expose_spawn_agent_service_tier = true;
             config.multi_agent_v2.disable_native_tools = disable_native_tools;
             config.workspace_roots = vec![config.cwd.clone()];
         })
@@ -2445,7 +2449,7 @@ async fn multi_agent_catalog_parameters(
     } else if disable_native_tools {
         (
             "multi_agent_native_tools_hidden",
-            "Native tools and native usage guidance are unavailable.",
+            "The root receives the session concurrency limit with native tools hidden.",
         )
     } else {
         (
@@ -3515,6 +3519,53 @@ async fn subagent_waits_for_its_inherited_environment_configuration() -> Result<
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn indexed_search_rollout_request_context() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = start_mock_server().await;
+    let mock = mount_sse_sequence(
+        &server,
+        vec![sse(vec![ev_completed("indexed-search-request")])],
+    )
+    .await;
+    let test = test_codex()
+        .with_model("gpt-5.4")
+        .with_config(|config| {
+            config.workspace_roots = vec![config.cwd.clone()];
+        })
+        .with_pre_build_hook(|codex_home| {
+            std::fs::write(
+                codex_home.join("config.toml"),
+                "[features]\nweb_search_indexed_default = true\n",
+            )
+            .expect("write indexed search rollout config");
+        })
+        .build_with_auto_env(&server)
+        .await?;
+
+    test.submit_text_turn("Find the latest release notes.")
+        .await?;
+    let requests = mock.requests();
+    let body = requests[0].body_json();
+    assert_eq!(
+        body["tools"]
+            .as_array()
+            .and_then(|tools| { tools.iter().find(|tool| tool["type"] == "web_search") }),
+        Some(&json!({
+            "type": "web_search",
+            "external_web_access": true,
+            "indexed_web_access": true,
+        })),
+    );
+    insta::assert_snapshot!(context_snapshot::format_request_history_snapshot(
+        "A restricted thread with the indexed-search rollout enabled advertises indexed web search in its first model request.",
+        &requests,
+        &ContextSnapshotOptions::default().include_request_settings(),
+    ));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prediction_fork_inherits_parent_context() -> Result<()> {
     skip_if_no_network!(Ok(()));
     let requests = super::reasoning_effort_override::prediction_fork_requests().await?;
@@ -4299,13 +4350,15 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
         assert_eq!(positions.len(), 1, "{text}");
         positions[0]
     };
-    let default = position("# Collaboration Mode: Default");
+    let permissions = position("<permissions instructions>");
     let draft = position("Draft the launch notes.");
     let compaction = position("ASYNC_LAUNCH_CHECKPOINT");
     let plan = position("Plan Mode");
     if matches!(suffix, LiveSuffix::User) {
         let user = position("Check who can finish the notes.");
-        assert!(draft < compaction && compaction < default && default < plan && plan < user);
+        assert!(
+            draft < compaction && compaction < permissions && permissions < plan && plan < user
+        );
         let entries = requests.iter().map(SnapshotEntry::body).collect::<Vec<_>>();
         insta::assert_snapshot!(
             "astra_async_compaction_with_live_suffix",
@@ -4321,9 +4374,11 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
             suffix,
             LiveSuffix::RetainedTool | LiveSuffix::OverBudgetRetainedTool
         ) {
-            assert!(draft < compaction && compaction < default && default < plan && plan < tool);
+            assert!(
+                draft < compaction && compaction < permissions && permissions < plan && plan < tool
+            );
         } else {
-            assert!(default < draft && draft < compaction && compaction < plan && plan < tool);
+            assert!(permissions < draft && draft < compaction && compaction < plan && plan < tool);
         }
         let assistant = position("I will check who is available.");
         let call = input
@@ -4592,34 +4647,29 @@ async fn astra_async_compaction_preserves_exec_catalog(change: ExecCatalogRefres
                 core_test_support::responses::namespace_child_tool(item, "functions", "exec")
             })
             .expect("initial exec declaration");
-        assert_eq!(exec_declarations, vec![initial_exec]);
-        assert!(exec_positions[0] < compaction && compaction < user);
-        let is_view_image_update = |item: &&serde_json::Value| {
-            item["role"] == "developer"
-                && item["content"][0]["text"]
-                    .as_str()
-                    .is_some_and(|text| text.lines().any(|line| line == "### `view_image`"))
-        };
-        let live_update = requests[2]["input"]
+        let live_exec = requests[2]["input"]
             .as_array()
             .expect("input before adoption")
             .iter()
-            .find(is_view_image_update)
-            .expect("view_image redefinition during background compaction");
+            .rev()
+            .find_map(|item| {
+                core_test_support::responses::namespace_child_tool(item, "functions", "exec")
+            })
+            .expect("full exec refresh during background compaction");
+        let live_description = live_exec["description"].as_str().expect("exec description");
+        assert!(live_description.starts_with("Previous exec instructions."));
         assert!(
-            live_update["content"][0]["text"]
-                .as_str()
-                .expect("view_image update text")
-                .contains("detail?: \"high\" | \"original\"")
+            live_description
+                .split_once("### `view_image`\n")
+                .and_then(|(_, tool)| tool.split("\n### ").next())
+                .is_some_and(|tool| tool.contains("detail?: \"high\" | \"original\""))
         );
-        assert_eq!(
-            input
-                .iter()
-                .filter(is_view_image_update)
-                .collect::<Vec<_>>(),
-            vec![live_update]
+        assert_eq!(exec_declarations, vec![initial_exec, live_exec]);
+        assert!(
+            exec_positions[0] < compaction
+                && compaction < exec_positions[1]
+                && exec_positions[1] < user
         );
-        assert!(input[compaction + 1..].contains(live_update));
         return Ok(());
     }
     assert_eq!(exec_declarations.len(), 2);

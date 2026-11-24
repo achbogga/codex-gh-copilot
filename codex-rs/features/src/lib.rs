@@ -41,6 +41,7 @@ pub use feature_configs::NonPrefixedMcpToolNamesConfigToml;
 pub use feature_configs::RemoteMessageBoardConfigToml;
 use feature_configs::RemovedAppsMcpPathOverrideConfigToml;
 pub use feature_configs::RolloutBudgetConfigToml;
+pub use feature_configs::SendMessageToUserAsyncConfigToml;
 pub use feature_configs::SleepToolConfigToml;
 pub use feature_configs::SleepToolMode;
 pub use feature_configs::TokenBudgetConfigToml;
@@ -155,6 +156,8 @@ pub enum Feature {
     CodeMode,
     /// Expose ranked tool discovery inside JavaScript code mode.
     CodeModeToolSearch,
+    /// Omit duplicate MCP text fallbacks when Code Mode prints the original result.
+    CodeModeMcpResultDedup,
     /// Removed compatibility flag for the configurable code-mode exec yield timeout.
     CodeModeBufferedExec,
     /// Run JavaScript code mode in the standalone host process.
@@ -203,6 +206,8 @@ pub enum Feature {
     /// Allow the model to request web searches that fetch cached content.
     /// Takes precedence over `WebSearchRequest`.
     WebSearchCached,
+    /// Prefer indexed search when the implicit cached default can be upgraded.
+    WebSearchIndexedDefault,
     /// Expose the extension-backed standalone web search tool.
     StandaloneWebSearch,
     /// Request the legacy Landlock mode of the Linux sandbox.
@@ -411,6 +416,8 @@ pub enum Feature {
     ExternalMigration,
     /// Enable extension-backed image generation.
     ImageGeneration,
+    /// Load the image generation tool definition on demand in code mode.
+    DeferImageGeneration,
     /// Allow the image-generation tool to request a backend-assembled GIF.
     ImageGenerationAnimation,
     /// Omit inline image and audio content from app-server item notifications.
@@ -464,6 +471,8 @@ pub enum Feature {
     GuardianRootHandoffContext,
     /// Review state-changing MAv2 calls and preserve native calls in Guardian history.
     GuardianNativeMultiAgentHistory,
+    /// Frame the current native agent call as a distinct Guardian approval request.
+    GuardianNativeActionFraming,
     /// Include the verified enclosing invocation in nested Guardian approvals.
     GuardianNestedApprovalContext,
     /// Include completed node_repl or cua_repl Code Mode responses in Guardian reviews.
@@ -632,6 +641,8 @@ pub struct LegacyFeatureUsage {
 pub struct Features {
     enabled: BTreeSet<Feature>,
     legacy_usages: BTreeSet<LegacyFeatureUsage>,
+    /// Spawned agents require their own opt-in, independent of the root feature flag.
+    pub subagent_async_messages_enabled: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -669,12 +680,16 @@ impl Features {
         }
         Self {
             enabled: set,
-            legacy_usages: BTreeSet::new(),
+            ..Self::default()
         }
     }
 
     pub fn enabled(&self, f: Feature) -> bool {
         self.enabled.contains(&f)
+    }
+
+    pub fn defer_image_generation_enabled(&self) -> bool {
+        self.enabled(Feature::DeferImageGeneration)
     }
 
     /// Whether to advertise GIF output in the image-generation tool.
@@ -982,6 +997,14 @@ pub fn canonical_feature_for_key(key: &str) -> Option<Feature> {
         .map(|spec| spec.id)
 }
 
+/// Field that carries a feature's boolean shorthand when it is written as a table.
+pub fn feature_toggle_field(key: &str) -> &'static str {
+    match key {
+        "send_message_to_user_async" => "root_agent",
+        _ => "enabled",
+    }
+}
+
 /// Returns `true` if the provided string matches a known `[features]` key.
 pub fn is_known_feature_key(key: &str) -> bool {
     key == "tool_registry" || feature_for_key(key).is_some()
@@ -1019,6 +1042,8 @@ pub struct FeaturesToml {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_time_reminder: Option<FeatureToml<CurrentTimeReminderConfigToml>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_message_to_user_async: Option<FeatureToml<SendMessageToUserAsyncConfigToml>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sleep_tool: Option<FeatureToml<SleepToolConfigToml>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_agent_instances: Option<FeatureToml<RuntimeAgentInstancesConfigToml>>,
@@ -1033,6 +1058,11 @@ pub struct FeaturesToml {
 
 impl Features {
     fn apply_toml(&mut self, features: &FeaturesToml) {
+        if let Some(FeatureToml::Config(config)) = &features.send_message_to_user_async
+            && let Some(subagents) = config.subagents
+        {
+            self.subagent_async_messages_enabled = subagents;
+        }
         let entries = features.entries();
         self.apply_map(&entries);
     }
@@ -1098,6 +1128,13 @@ impl FeaturesToml {
         }
         if let Some(enabled) = self.network_proxy.as_ref().and_then(FeatureToml::enabled) {
             entries.insert(Feature::NetworkProxy.key().to_string(), enabled);
+        }
+        if let Some(enabled) = self
+            .send_message_to_user_async
+            .as_ref()
+            .and_then(FeatureToml::enabled)
+        {
+            entries.insert(Feature::SendMessageToUserAsync.key().to_string(), enabled);
         }
         if let Some(enabled) = self.sleep_tool.as_ref().and_then(FeatureToml::enabled) {
             entries.insert(Feature::SleepTool.key().to_string(), enabled);
@@ -1368,6 +1405,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: false,
     },
     FeatureSpec {
+        id: Feature::CodeModeMcpResultDedup,
+        key: "code_mode_mcp_result_dedup",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
         id: Feature::CodeModeBufferedExec,
         key: "code_mode_buffered_exec",
         stage: Stage::Removed,
@@ -1461,6 +1504,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         id: Feature::WebSearchCached,
         key: "web_search_cached",
         stage: Stage::Deprecated,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::WebSearchIndexedDefault,
+        key: "web_search_indexed_default",
+        stage: Stage::Stable,
         default_enabled: false,
     },
     FeatureSpec {
@@ -2090,6 +2139,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: true,
     },
     FeatureSpec {
+        id: Feature::DeferImageGeneration,
+        key: "defer_image_generation",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
         id: Feature::ImageGenerationAnimation,
         key: "image_generation_animation",
         stage: Stage::UnderDevelopment,
@@ -2140,8 +2195,8 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::ConcurrentReasoningSummaries,
         key: "concurrent_reasoning_summaries",
-        stage: Stage::UnderDevelopment,
-        default_enabled: false,
+        stage: Stage::Stable,
+        default_enabled: true,
     },
     FeatureSpec {
         id: Feature::OutputTokenReplay,
@@ -2254,6 +2309,12 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::GuardianNativeMultiAgentHistory,
         key: "guardian_native_multi_agent_history",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::GuardianNativeActionFraming,
+        key: "guardian_native_action_framing",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
     },
@@ -2563,7 +2624,7 @@ pub fn unstable_features_warning_event(
             let is_enabled = value.as_bool() == Some(true)
                 || value
                     .as_table()
-                    .and_then(|table| table.get("enabled"))
+                    .and_then(|table| table.get(feature_toggle_field(key)))
                     .and_then(toml::Value::as_bool)
                     == Some(true);
             if !is_enabled {

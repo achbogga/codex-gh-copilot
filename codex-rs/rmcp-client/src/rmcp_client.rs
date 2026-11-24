@@ -1430,7 +1430,14 @@ impl RmcpClient {
         Ok(())
     }
 
-    async fn create_pending_transport(
+    // Keep the transport future's polling code in this crate for both startup and recovery.
+    fn create_pending_transport(
+        transport_recipe: &TransportRecipe,
+    ) -> BoxFuture<'_, Result<PendingTransport>> {
+        Box::pin(Self::create_pending_transport_inner(transport_recipe))
+    }
+
+    async fn create_pending_transport_inner(
         transport_recipe: &TransportRecipe,
     ) -> Result<PendingTransport> {
         match transport_recipe {
@@ -1863,7 +1870,13 @@ impl RmcpClient {
         {
             Ok(result) => Ok(result),
             Err(error) if Self::is_session_expired_404(&error) => {
-                self.reinitialize_after_session_expiry(&service).await?;
+                self.reinitialize_after_session_expiry(&service)
+                    .await
+                    .inspect_err(|_| {
+                        if let TransportRecipe::StreamableHttp { server_name, .. } = &self.transport_recipe {
+                            tracing::error!(server = ?server_name, operation = label, "MCP operation failed during session recovery");
+                        }
+                    })?;
                 let recovered_service = self.service().await?;
                 Self::run_service_operation_with_transient_retries(
                     recovered_service,
@@ -1996,7 +2009,14 @@ impl RmcpClient {
             })
     }
 
-    async fn reinitialize_after_session_expiry(
+    fn reinitialize_after_session_expiry<'a>(
+        &'a self,
+        failed_service: &'a Arc<RunningService<RoleClient, ElicitationClientService>>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.reinitialize_after_session_expiry_inner(failed_service))
+    }
+
+    async fn reinitialize_after_session_expiry_inner(
         &self,
         failed_service: &Arc<RunningService<RoleClient, ElicitationClientService>>,
     ) -> Result<()> {

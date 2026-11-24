@@ -1,11 +1,86 @@
 //! Host adapter types and assessment results for synchronous Guardian review.
 //! The extension supplies agent startup and owns the reviewer pool and its lifecycle.
 
+use crate::context_manager::ContextManager;
 pub use crate::guardian::GuardianReviewSession;
 pub use crate::guardian::GuardianReviewState;
 pub use crate::guardian::PreparedGuardianContext;
 pub use crate::guardian::prepare_review_prewarm;
 pub use crate::mcp_tool_call::conversation_history::conversation_history_tools;
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use tokio::sync::watch;
+
+/// Tracks root evidence that is visible in memory and still awaiting a history append.
+/// Only reviewers that read persisted history install this tracker.
+#[derive(Default)]
+pub struct PendingReviewWrites {
+    pending: Mutex<Vec<watch::Receiver<bool>>>,
+}
+
+/// Receipt for one history append. Dropping it without confirmation leaves the
+/// evidence unavailable to reviews for the lifetime of this root.
+pub(crate) struct ReviewWrite(watch::Sender<bool>);
+
+impl ReviewWrite {
+    /// Record under the session lock so a reviewer cannot see the new revision
+    /// before its pending write is registered.
+    pub(crate) fn record<T>(
+        writes: Option<&PendingReviewWrites>,
+        history: &mut ContextManager,
+        record: impl FnOnce(&mut ContextManager) -> T,
+    ) -> (T, Option<Self>) {
+        let Some(writes) = writes else {
+            return (record(history), None);
+        };
+        let before = history.guardian_revisions();
+        let result = record(history);
+        let write = if history.guardian_revisions() != before {
+            writes.begin()
+        } else {
+            None
+        };
+        (result, write)
+    }
+
+    pub(crate) fn confirm(self) {
+        self.0.send_replace(true);
+    }
+}
+
+impl PendingReviewWrites {
+    fn begin(&self) -> Option<ReviewWrite> {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.retain(|write| !*write.borrow());
+        // A dropped or failed append leaves a gap for this root's lifetime.
+        if pending
+            .iter()
+            .any(|write| write.has_changed().is_err() && !*write.borrow())
+        {
+            return None;
+        }
+        let (appended, write) = watch::channel(/*init*/ false);
+        pending.push(write);
+        Some(ReviewWrite(appended))
+    }
+
+    /// Wait for writes already visible to this review. Later instructions are
+    /// covered by the reviewer's authorization recheck and its next attempt.
+    pub async fn wait(&self) -> Result<(), ReviewPreparationError> {
+        let pending = {
+            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            pending.retain(|write| !*write.borrow());
+            pending.clone()
+        };
+        for mut write in pending {
+            write
+                .wait_for(|appended| *appended)
+                .await
+                .map_err(|_| ReviewPreparationError::HistoryWriteUnconfirmed)?;
+        }
+        Ok(())
+    }
+}
 
 /// Retrieval guidance for the tools installed in a private verdict session.
 #[derive(Clone)]
@@ -36,7 +111,8 @@ pub fn reviewer_headers(config: &crate::config::Config) -> crate::CodexResponses
     }
 }
 
-/// A thread's synchronous reviewer. Bind the evidence catch-up to the action before it waits.
+/// A thread's synchronous reviewer. Bind its evidence position before the action waits.
+/// Routing may hand the action to a human without ever requesting preparation.
 pub trait AttachedReviewer: Send + Sync {
     fn bind(self: std::sync::Arc<Self>) -> BoundReviewer;
 }
@@ -53,6 +129,10 @@ pub struct BoundReviewer {
 pub enum ReviewPreparationError {
     #[error("Guardian board evidence is unavailable")]
     EvidenceUnavailable,
+    #[error(
+        "An instruction may not have been saved. Reload the root thread, check the history and resend any missing instructions before retrying."
+    )]
+    HistoryWriteUnconfirmed,
     #[error("timed out preparing Guardian review")]
     PreparationTimedOut,
     #[error("reviewer is unavailable")]
@@ -63,7 +143,8 @@ pub enum ReviewPreparationError {
     Cancelled,
 }
 
-/// Reserve the actor's reviewer after routing and delivery have covered the bound action.
+/// Reserve the actor's reviewer after routing and delivery have covered this attempt.
+/// A retry must cover authorization changes since the previous attempt.
 pub trait ReviewerPreparation: Send + Sync {
     fn prepare<'a>(
         &'a self,

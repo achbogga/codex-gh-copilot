@@ -76,7 +76,7 @@ pub(crate) async fn review_tool_call(
             ));
         }
     };
-    if history.raw_items().rev().skip(1).any(|item| {
+    if history.raw_items().any(|item| {
         matches!(item, ResponseItem::FunctionCall { name, namespace, .. }
             if name == "request_permissions"
                 && ToolName::new(namespace.clone(), name).is_default_namespace())
@@ -248,7 +248,7 @@ pub(crate) async fn review_tool_call(
                 other => CodexErr::Fatal(format!("Guardian assessment failed: {other:?}")),
             })?;
         Ok(GuardianReviewResult {
-            call_id: invocation.call_id,
+            call_id: invocation.call_id.into(),
             assessment,
         })
     };

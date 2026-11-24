@@ -1,4 +1,5 @@
-//! Restricted editing retains drafts and allows local warnings, configuration, and quit commands.
+//! Restricted editing retains drafts and limits slash dispatch to local commands.
+//! A reconnect can replace the composer. Preserve the slash selection with the draft.
 //! Unavailable threads also allow recovery and other local commands.
 //! Connected unavailable threads retain the empty-prompt agents shortcut.
 //! Paste Enter handling is shared with normal submission so buffered newlines survive both paths.
@@ -8,6 +9,44 @@
 //! Offline draft edits also consume the Astra sparkle opportunity before rendering.
 
 use super::*;
+use crate::bottom_pane::BottomPane;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DisconnectedCommandState {
+    cursor: usize,
+    selected: Option<CommandItem>,
+    dismissed: Option<String>,
+}
+
+impl BottomPane {
+    pub(crate) fn disconnected_command_state(&self) -> Option<DisconnectedCommandState> {
+        let composer = &self.composer;
+        if composer.popups.restricted_input_mode != Some(RestrictedInputMode::Disconnected)
+            || composer.draft.is_bash_mode
+            || !composer.draft.textarea.text().starts_with('/')
+        {
+            return None;
+        }
+        Some(DisconnectedCommandState {
+            cursor: composer.logical_cursor(),
+            selected: match &composer.popups.active {
+                ActivePopup::Command(popup) => popup.current_item(),
+                _ => None,
+            },
+            dismissed: composer.popups.dismissed_command_token.clone(),
+        })
+    }
+
+    pub(crate) fn restore_disconnected_command(&mut self, state: DisconnectedCommandState) {
+        self.composer.popups.active = ActivePopup::None;
+        self.composer.popups.dismissed_command_token = state.dismissed;
+        self.set_composer_cursor(state.cursor);
+        if let ActivePopup::Command(popup) = &mut self.composer.popups.active {
+            // An absent selection matters too, e.g. when the cursor split the name offline.
+            popup.restore_selection(state.selected);
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RestrictedInputMode {
@@ -16,9 +55,34 @@ pub(crate) enum RestrictedInputMode {
     DraftHandoff,
 }
 
+impl RestrictedInputMode {
+    fn allows_command(self, command: SlashCommand) -> bool {
+        match self {
+            Self::Disconnected => command.available_when_disconnected(),
+            Self::UnavailableThread => {
+                command == SlashCommand::Config || command.available_when_thread_unavailable()
+            }
+            Self::DraftHandoff => false,
+        }
+    }
+}
+
 impl ChatComposer {
+    pub(crate) fn accepts_reconnect_shortcut(&self) -> bool {
+        !self.is_vim_enabled() || self.draft.textarea.uses_vim_insert_cursor()
+    }
+
     pub(crate) fn set_restricted_input_mode(&mut self, mode: Option<RestrictedInputMode>) {
+        let was_disconnected =
+            self.popups.restricted_input_mode == Some(RestrictedInputMode::Disconnected);
         self.popups.restricted_input_mode = mode;
+        let disconnected = mode == Some(RestrictedInputMode::Disconnected);
+        if was_disconnected != disconnected
+            && let ActivePopup::Command(popup) = &mut self.popups.active
+        {
+            popup.set_disconnected(disconnected);
+            self.sync_restricted_slash_popup();
+        }
         // Reconcile a popup opened before the routing mode changed, before Tab can accept it.
         if matches!(self.popups.active, ActivePopup::Argument(_)) {
             self.sync_slash_argument_popup(/*allow*/ true);
@@ -109,12 +173,10 @@ impl ChatComposer {
         }
         self.cancel_history_search();
         self.attachments.clear_remote_image_selection();
-        if mode != RestrictedInputMode::UnavailableThread
-            || !matches!(
-                self.popups.active,
-                ActivePopup::Command(_) | ActivePopup::Argument(_)
-            )
-        {
+        if !matches!(
+            self.popups.active,
+            ActivePopup::Command(_) | ActivePopup::Argument(_)
+        ) {
             self.popups.active = ActivePopup::None;
         }
         self.set_disable_paste_burst(/*disabled*/ true);
@@ -139,8 +201,7 @@ impl ChatComposer {
             self.draft.textarea_state.get_mut().follow_cursor();
             return InputResult::None;
         }
-        if mode == RestrictedInputMode::UnavailableThread
-            && self.draft.textarea.wants_vim_search_key(key)
+        if self.draft.textarea.wants_vim_search_key(key)
             && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
         {
             self.popups.active = ActivePopup::None;
@@ -166,11 +227,10 @@ impl ChatComposer {
                     slash_input::command_popup_filter_text(first_line, /*cursor*/ 0);
                 self.edit_restricted_draft(key);
             }
-            self.sync_unavailable_slash_popup();
+            self.sync_restricted_slash_popup();
             return result;
         }
-        if mode == RestrictedInputMode::UnavailableThread
-            && pending_pastes.is_empty()
+        if pending_pastes.is_empty()
             && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
             && let ActivePopup::Command(popup) = &self.popups.active
         {
@@ -180,10 +240,16 @@ impl ChatComposer {
             {
                 let text = self.draft.textarea.text();
                 if !matches!(selected, CommandItem::Builtin(command)
-                    if (command == SlashCommand::Config || command.available_when_thread_unavailable())
+                    if mode.allows_command(command)
                         && text.trim().lines().count() == 1
                         && (command.supports_inline_args()
                             || text.split_once(char::is_whitespace).is_none_or(|(_, args)| args.trim().is_empty())))
+                {
+                    return InputResult::None;
+                }
+                if submit
+                    && let CommandItem::Builtin(command) = selected
+                    && self.reject_slash_command_if_unavailable(&SlashCommandItem::Builtin(command))
                 {
                     return InputResult::None;
                 }
@@ -191,12 +257,15 @@ impl ChatComposer {
                 let result = self
                     .handle_key_event_with_slash_popup(
                         popup_key,
-                        slash_input::SlashPopupInputMode::UnavailableThread,
+                        slash_input::SlashPopupInputMode::Restricted,
                     )
                     .0;
                 self.reset_vim_mode_after_successful_dispatch(&result);
-                self.sync_unavailable_slash_popup();
+                self.sync_restricted_slash_popup();
                 return result;
+            }
+            if submit && popup.blocks_submit_fallback() {
+                return InputResult::None;
             }
             if !submit
                 && (matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Esc)
@@ -213,7 +282,7 @@ impl ChatComposer {
                 let result = self
                     .handle_key_event_with_slash_popup(
                         key,
-                        slash_input::SlashPopupInputMode::UnavailableThread,
+                        slash_input::SlashPopupInputMode::Restricted,
                     )
                     .0;
                 if vim_escape {
@@ -228,13 +297,20 @@ impl ChatComposer {
         {
             let input = self.slash_input();
             let text = self.draft.textarea.text();
+            // A partial name under the cursor hides the popup offline. Don't
+            // dispatch the full draft in place of the previously highlighted row.
+            if mode == RestrictedInputMode::Disconnected
+                && let Some((_, tail)) =
+                    slash_input::command_under_cursor(text, self.logical_cursor())
+                && tail.starts_with(|ch: char| !ch.is_whitespace())
+            {
+                return InputResult::None;
+            }
             let command = input
                 .bare_command(text)
                 .or_else(|| input.inline_command(text).map(|command| command.command))
                 .filter(|_| text.trim().lines().count() == 1);
-            if matches!(command, Some(SlashCommandItem::Builtin(command))
-                if matches!(command, SlashCommand::Warnings | SlashCommand::Config | SlashCommand::Rc | SlashCommand::Quit | SlashCommand::Exit)
-                    || mode == RestrictedInputMode::UnavailableThread && command.available_when_thread_unavailable())
+            if matches!(command, Some(SlashCommandItem::Builtin(command)) if mode.allows_command(command))
                 && let Some(result) = self
                     .try_dispatch_bare_slash_command()
                     .or_else(|| self.try_dispatch_slash_command_with_args())
@@ -251,14 +327,12 @@ impl ChatComposer {
             && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
         {
             self.edit_restricted_draft(key);
-            if mode == RestrictedInputMode::UnavailableThread {
-                self.sync_unavailable_slash_popup();
-            }
+            self.sync_restricted_slash_popup();
         }
         InputResult::None
     }
 
-    fn sync_unavailable_slash_popup(&mut self) {
+    fn sync_restricted_slash_popup(&mut self) {
         let allow = self.slash_commands_enabled()
             && !self.draft.is_bash_mode
             && self.draft.textarea.vim_query().is_none();

@@ -12,6 +12,7 @@ use std::task::Poll;
 
 use crate::context::ContextualUserFragment;
 use crate::context::UserGoalUpdate;
+use crate::guardian_review::ReviewWrite;
 use codex_history::CodexHarnessMetadata;
 use codex_history::ResponseItemEnvelope;
 use codex_history::RetainedContextEvent;
@@ -19,6 +20,7 @@ use codex_history::RetainedUserMessage;
 use codex_history::RolloutItem;
 use codex_protocol::models::ResponseItem;
 use codex_thread_store::PersistContext;
+use codex_utils_output_truncation::TruncationPolicy;
 use tokio::sync::Semaphore;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -85,14 +87,12 @@ impl Session {
         &self,
         update: UserGoalUpdate,
     ) -> std::io::Result<()> {
-        // Goal metadata must not initialize a model step, even on a goal-first thread.
-        // Keep context construction off callers' stacks, including the TUI RPC dispatcher.
-        let context = Box::pin(self.new_inject_items_context()).await;
+        let sub_id = self.next_internal_sub_id();
         // Earlier Code Mode messages may need the persistence lock before this can return.
         let user_input_order = self.reserve_user_input_order().await;
         let _guard = thread_settings::acquire_persistence_lock(self).await;
         let mut item = ContextualUserFragment::into(update);
-        Self::stamp_response_item_for_history(&mut item, &context.sub_id);
+        Self::stamp_response_item_for_history(&mut item, &sub_id);
         self.assign_missing_response_item_id(&mut item);
         let mut item = ResponseItemEnvelope {
             item,
@@ -117,9 +117,10 @@ impl Session {
             .await?;
         self.state.lock().await.history.record_annotated_items(
             std::slice::from_mut(&mut item),
-            context.model_info().truncation_policy.into(),
+            // This is a user message. Only tool outputs use the truncation policy.
+            TruncationPolicy::Bytes(0),
         );
-        self.send_raw_response_items(&context, std::slice::from_ref(&item.item))
+        self.send_raw_response_items(&sub_id, std::slice::from_ref(&item.item))
             .await;
         Ok(())
     }
@@ -159,14 +160,16 @@ impl Session {
         // Share the checkpoint persistence lock so a fact cannot land on the wrong side
         // of the checkpoint/suffix boundary. Ephemeral threads use the same live state.
         let _guard = thread_settings::acquire_persistence_lock(self).await;
-        if self
-            .state
-            .lock()
-            .await
-            .history
-            .record_retained_context_for_persistence(&mut event)
-        {
-            self.persist_rollout_items(&[RolloutItem::RetainedContext(event)])
+        let (recorded, write) = {
+            let mut state = self.state.lock().await;
+            ReviewWrite::record(
+                self.pending_review_writes.as_deref(),
+                &mut state.history,
+                |history| history.record_retained_context_for_persistence(&mut event),
+            )
+        };
+        if recorded {
+            self.persist_rollout_items_with_ack(&[RolloutItem::RetainedContext(event)], write)
                 .await;
         }
     }
@@ -225,9 +228,11 @@ impl Session {
                 retained_source: None,
                 acceptance_order: state.history.reserve_input_order(),
             };
-            state
-                .history
-                .record_retained_context_for_persistence(&mut event);
+            let (_, write) = ReviewWrite::record(
+                session.pending_review_writes.as_deref(),
+                &mut state.history,
+                |history| history.record_retained_context_for_persistence(&mut event),
+            );
             let mut pending = session
                 .code_mode_message_tasks
                 .pending_persistence
@@ -235,7 +240,7 @@ impl Session {
                 .unwrap_or_else(PoisonError::into_inner);
             pending.retain(|recording| recording.has_changed().is_ok());
             pending.push(pending_recording);
-            (event, boundary)
+            (event, boundary, write)
         });
         // Poll while still at the confirmed MCP response boundary. A free state lock
         // reserves the order now; a busy lock queues this reservation ahead of a
@@ -248,14 +253,14 @@ impl Session {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .spawn(async move {
-                let (event, _boundary) = match reservation {
+                let (event, _boundary, write) = match reservation {
                     Poll::Ready(reservation) => reservation,
                     Poll::Pending => reserve.await,
                 };
                 let _guard = thread_settings::acquire_persistence_lock(&persistence_session).await;
                 // A distinct delivery still belongs in the rollout when the live window is full.
                 persistence_session
-                    .persist_rollout_items(&[RolloutItem::RetainedContext(event)])
+                    .persist_rollout_items_with_ack(&[RolloutItem::RetainedContext(event)], write)
                     .await;
                 drop(recorded);
             });
