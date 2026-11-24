@@ -250,6 +250,17 @@ export async function startBridge({
             ),
           );
         }
+        // A pre-response 408 is a request timeout, not an authentication,
+        // policy, quota or context rejection. Keep its real status so native
+        // Codex owns bounded retry/backoff without a second SDK inference loop.
+        if (status === 408) {
+          if (response.destroyed) return;
+          return fail(
+            response,
+            408,
+            "Copilot request timed out before starting a response (HTTP 408). Native Codex may retry within its configured limit.",
+          );
+        }
         // An upstream 499 before any model output is a transport failure, not
         // an invalid prompt. Leave retries to Codex's bounded recovery. A
         // cancelled native caller must stay cancelled.

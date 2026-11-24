@@ -79,6 +79,8 @@ Native `additional_tools` records carry incremental tool declarations inside sav
 
 All launchers explicitly set `features.api_key_model_discovery=false`. Codex 0.161 enables API-key model discovery by default, but this bridge implements Responses rather than Codex's discovery endpoint. The Copilot SDK still checks the seat's enabled model catalog and context limits at every launch. This setting applies to `cxf`, `cxo`, the direct launcher, and Docker; verify it with `cxf features list`.
 
+An upstream [HTTP 408 request timeout](https://www.rfc-editor.org/rfc/rfc9110.html#name-408-request-timeout) before a response keeps its real status and enters native Codex's bounded retry/backoff. Diagnostics classify it as `request_timeout`. It does not trigger compaction or a permanent authentication/policy rejection. The bridge makes one upstream request per native attempt, preserves completed tool results, and keeps caller cancellation effective. Repeated timeouts stop at the native retry limit; authentication, policy, quota and encrypted-content rejections retain their existing protections.
+
 ### Native session switching
 
 Use `/model` in an existing `cxf` session. Visible conversation, structured native tool calls and results, call/result IDs, filesystem changes and native session storage remain available to the destination. A normal switch retains the original history rather than replacing it with a handoff summary. Each model receives its own advertised context window and supported reasoning settings. Claude, Grok and MAI can use native direct tools alongside Code Mode, so a direct shell or patch call in an earlier model's history does not force the next model into a different tool convention.

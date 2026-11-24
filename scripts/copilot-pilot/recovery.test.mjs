@@ -51,6 +51,9 @@ for (const mode of [
   "http-denied",
   "http-cancelled",
   "http-cancelled-exhausted",
+  "http-request-timeout",
+  "http-request-timeout-after-tool",
+  "http-request-timeout-exhausted",
   "quota-denied",
   "generic-denied",
   "encrypted-agent-denied",
@@ -109,6 +112,10 @@ for (const mode of [
             });
           if (mode === "http-denied")
             return new Response("private upstream denial", { status: 403 });
+          if (mode === "http-request-timeout-exhausted" ||
+              mode === "http-request-timeout" && requests.length === 1 ||
+              mode === "http-request-timeout-after-tool" && requests.length === 2)
+            return new Response("PRIVATE_UPSTREAM_TIMEOUT", { status: 408 });
           if (
             mode === "http-cancelled-exhausted" ||
             (mode === "http-cancelled" && requests.length === 1)
@@ -154,6 +161,13 @@ for (const mode of [
                 );
               },
             });
+          else if (mode === "http-request-timeout-after-tool" && requests.length === 1)
+            body = encode([
+              { type: "response.output_item.done", item: {
+                type: "custom_tool_call", call_id: "write-once", name: "exec", namespace: "functions",
+                input: 'text(await tools.exec_command({cmd: "printf once >> counter.txt", max_output_tokens: 1000}));',
+              } }, done,
+            ]);
           else if (requests.length > 1 && !exhausted)
             body = encode(success);
           else if (mode === "interrupted")
@@ -278,11 +292,16 @@ for (const mode of [
         compactFirst ? 4
           : mode === "external-watch" || mode.endsWith("denied") ? 1
           : mode === "http-cancelled-exhausted" ? 30
+          : mode === "http-request-timeout-after-tool" ? 3
           : exhausted ? 6
           : mode === "socket-second-retry" ? 3 : 2,
         text,
       );
       assert.doesNotMatch(text, /private upstream denial|PRIVATE_/);
+      if (mode.startsWith("http-request-timeout")) {
+        assert.doesNotMatch(text, /This rejection is not retried|authentication|model compatibility|CONTEXT CHECKPOINT COMPACTION/);
+        if (exhausted) assert.match(text, /HTTP 408/);
+      }
       if (mode === "socket-exhausted") assert.match(text, /UND_ERR_SOCKET/);
       if (compactFirst) {
         assert.match(JSON.stringify(requests[1].input), /CONTEXT CHECKPOINT COMPACTION/,
@@ -293,7 +312,7 @@ for (const mode of [
         }
       }
       if (!failed) assert.match(output.stdout, /RECOVERED_OK/);
-      if (mode === "after-tool" || socketFailure) {
+      if (mode === "after-tool" || socketFailure || mode === "http-request-timeout-after-tool") {
         assert.equal(await readFile(join(root, "counter.txt"), "utf8"), "once");
         assert.ok(
           requests[1].input.some(

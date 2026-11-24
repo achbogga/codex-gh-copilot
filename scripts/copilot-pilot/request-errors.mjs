@@ -95,7 +95,7 @@ export function httpFailure(response) {
 
 async function readHttpFailure(response) {
   const failure = {
-    code: "unknown",
+    code: response.status === 408 ? "request_timeout" : "unknown",
     contextExceeded: response.status === 413,
   };
   let reader, timer;
