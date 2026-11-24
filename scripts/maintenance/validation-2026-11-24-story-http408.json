@@ -1,0 +1,52 @@
+{
+  "validated_at": "2026-11-24T22:36:36.721093+00:00",
+  "screen": "story",
+  "cause": {
+    "observed_upstream_status": 408,
+    "elapsed_ms": 61625,
+    "request_bytes": 1190246,
+    "latest_context_tokens": 306608,
+    "model_context_window": 950000,
+    "context_or_size_overflow": false,
+    "bridge_bug": "A pre-response request timeout entered the permanent 4xx rejection branch and stopped the native goal."
+  },
+  "repair": {
+    "real_http_408_status_preserved": true,
+    "native_bounded_retry_and_backoff": true,
+    "timeout_diagnostic_code": "request_timeout",
+    "bridge_and_sdk_do_not_add_inference_retries": true,
+    "caller_cancellation_preserved": true,
+    "authentication_policy_quota_tls_and_encryption_protections_preserved": true,
+    "completed_tool_results_retained_without_duplicate_side_effects": true
+  },
+  "validation": {
+    "complete_bridge_native_checks_passed": 183,
+    "screen_session_checks_passed": 29,
+    "native_screen_input_checks_passed": 3,
+    "total": 215,
+    "failed": 0,
+    "skipped": 0,
+    "focused_408_checks_included": 5,
+    "timeout_before_tools_recovered": true,
+    "timeout_after_tools_recovered_without_duplicate_write": true,
+    "repeated_timeouts_stop_at_native_retry_limit": true,
+    "cancelled_caller_not_retried": true
+  },
+  "live_verification": {
+    "same_native_root_thread_resumed": true,
+    "model": "claude-opus-5.5",
+    "reasoning": "max",
+    "native_goal_identity_and_budget_preserved": true,
+    "new_bridge_loaded_in_story": true,
+    "timeout_blocked_goal_natively_resumed": true,
+    "goal_state_at_verification": "active",
+    "fresh_tool_results_observed": 4,
+    "fresh_usage_records_observed": 4,
+    "fresh_errors_observed": 0,
+    "other_healthy_sessions_not_restarted": true
+  },
+  "rollout": "Applied to the story bridge and all future cxf launches. Other already-running bridges load the change on their next reload.",
+  "limits": "Remote Copilot timeouts and outages remain possible; repeated failures stop at the configured native retry limit.",
+  "http_semantics_source": "https://www.rfc-editor.org/rfc/rfc9110.html#name-408-request-timeout",
+  "private_goals_credentials_prompts_and_ciphertext_outside_repository": true
+}

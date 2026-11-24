@@ -1,6 +1,6 @@
 {
   "validated_at": "2026-11-24T17:45:01.336635+00:00",
-  "status": "updated-controller-pending",
+  "status": "updated",
   "runtime": {
     "codex": "0.172.0",
     "copilot_cli": "1.0.115",
@@ -80,10 +80,14 @@
   "session_verification": {
     "restored_selected_sessions_verified": 2,
     "controller_handoff_scheduled": true,
-    "controller_handoff_verified": false,
-    "total_sessions_verified_on_updated_frontend": 2
+    "controller_handoff_verified": true,
+    "total_sessions_verified_on_updated_frontend": 3,
+    "controller_current_frontend_verified": true,
+    "controller_actual_execution_bundle_verified": true,
+    "controller_model_reasoning_and_completed_goal_preserved": true
   },
   "upstream_contained_in_fork_head": true,
   "private_reports_goals_captures_histories_and_restore_maps_outside_repository": true,
-  "state_note": "States were checked during restoration; subsequent user work is left untouched."
+  "state_note": "States were checked during restoration; subsequent user work is left untouched.",
+  "controller_verified_at": "2026-11-24T22:36:36.721093+00:00"
 }
