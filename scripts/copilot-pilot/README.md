@@ -4,7 +4,7 @@ This fork's experimental adapter runs **real Codex**, including Code Mode, its n
 
 ## Run on Linux
 
-Requires Node.js 22+ (tested with 22.23.4), an authenticated `copilot` CLI (tested with 1.0.105), and the installed Codex executable bundle (tested with 0.166.0). Docker is needed only for the optional container launcher.
+Requires Node.js 22+ (tested with 22.23.5), an authenticated `copilot` CLI (tested with 1.0.115), and the installed Codex executable bundle (tested with 0.172.0). Docker is needed only for the optional container launcher.
 
 ```bash
 npm ci --prefix scripts/copilot-pilot --ignore-scripts
@@ -38,7 +38,7 @@ Native TUI clients can delegate execution to a managed app-server, and stalled C
 
 Installations that need the native Shift+Home/End editor repair can set `native_patch_dir` to `scripts/copilot-pilot/native-patches` in their private update configuration. Updates then apply the committed patch to the official stable source tag, build it outside this repository, run its five selection regressions, and preserve the complete verified stable bundle around the repaired executable. Immutable patched runtimes are reused only after checking the recipe and both executable hashes. `native_build_target` can select an existing Cargo cache. A legacy custom launcher requires its exact prior path in `codex_previous_bins`; unknown launcher changes still stop the update. This setting preserves keyboard behavior without leaving the native runtime on an older release.
 
-Copilot CLI 1.0.114 uses SDK protocol 4. The bridge now uses the official `@microsoft/copilot-sdk` package; the legacy `@github/copilot-sdk` 1.0.34 package supports protocol 3. Release checks and installation follow the new npm namespace together. A protocol mismatch reports the actual supported versions and requires updating both components; it is not retried as a credential or stream failure.
+Copilot CLI 1.0.115 uses SDK protocol 4, tested with `@microsoft/copilot-sdk` 2.0.2. The legacy `@github/copilot-sdk` 1.0.34 package supports protocol 3. Release checks and installation follow the new npm namespace together. A protocol mismatch reports the actual supported versions and requires updating both components; it is not retried as a credential or stream failure.
 
 ### Screen control center
 

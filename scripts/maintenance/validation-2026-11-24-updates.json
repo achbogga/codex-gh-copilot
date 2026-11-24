@@ -1,0 +1,89 @@
+{
+  "validated_at": "2026-11-24T17:45:01.336635+00:00",
+  "status": "updated-controller-pending",
+  "runtime": {
+    "codex": "0.172.0",
+    "copilot_cli": "1.0.115",
+    "copilot_sdk": "2.0.2",
+    "node": "22.23.5"
+  },
+  "sdk_package": "@microsoft/copilot-sdk",
+  "sdk_protocol": 4,
+  "upstream_head": "f67868d05034d989bcda1503795039cd7ac8e6a3",
+  "upstream_commits_merged_since_previous_update": 204,
+  "validation": {
+    "bridge_native_official_runtime_checks": 178,
+    "maintenance_and_dashboard_checks": 195,
+    "updater_checks": 23,
+    "native_selection_regressions": 5,
+    "total": 401,
+    "failed": 0,
+    "skipped": 0
+  },
+  "runtime_verification": {
+    "immutable_version_directories": true,
+    "codex_sha512_verified": true,
+    "copilot_sha256_verified": true,
+    "full_codex_bundle_and_code_mode_host_preserved": true,
+    "managed_codex_entries_updated": 3,
+    "old_running_executables_overwritten": false,
+    "release_notice_cache_refreshed": true,
+    "existing_managed_native_server_matches_verified_official_0172_bundle": true
+  },
+  "recovery": {
+    "cause": "Host reboot removed the old Screen servers; native histories remained on disk.",
+    "user_selected_scope": "Only threads with conversation activity on 2026-11-23 UTC.",
+    "restored_screen_names": [
+      "on_call",
+      "story"
+    ],
+    "exact_saved_root_threads_preserved": true,
+    "selected_models": {
+      "on_call": "gpt-6.1-sol",
+      "story": "claude-opus-5.5"
+    },
+    "selected_reasoning_preserved": "max",
+    "native_goal_states_budgets_and_usage_preserved": true,
+    "original_history_bytes_verified_by_prefix_hash": true,
+    "new_work_turns_started": 0,
+    "both_last_native_turns_completed_before_recovery": true,
+    "unselected_sessions_not_recreated": true,
+    "concurrent_thread_writers_started": false,
+    "native_node_and_copilot_executables_verified": true,
+    "idle_sessions_restored": 2
+  },
+  "dashboard_verification": {
+    "actual_cxf_top_json_launcher_passed": true,
+    "actual_cxf_top_table_launcher_passed": true,
+    "all_three_current_screens_identified": true,
+    "on_call_state": "idle",
+    "story_state": "complete",
+    "controller_state": "working",
+    "models_reasoning_and_context_metadata_available": true
+  },
+  "live_selected_model_checks": {
+    "native_version": "0.172.0",
+    "synthetic": false,
+    "sequence": [
+      "gpt-6.1-sol",
+      "claude-opus-5.5",
+      "gpt-6.1-sol"
+    ],
+    "same_native_thread_and_writer": true,
+    "passed_transitions": 2,
+    "failed_transitions": 0,
+    "requested_models_served_without_fallback": true,
+    "shell_and_patch_tools_verified": true,
+    "full_visible_history_retained": true,
+    "tests_used_generated_private_threads_only": true
+  },
+  "session_verification": {
+    "restored_selected_sessions_verified": 2,
+    "controller_handoff_scheduled": true,
+    "controller_handoff_verified": false,
+    "total_sessions_verified_on_updated_frontend": 2
+  },
+  "upstream_contained_in_fork_head": true,
+  "private_reports_goals_captures_histories_and_restore_maps_outside_repository": true,
+  "state_note": "States were checked during restoration; subsequent user work is left untouched."
+}
