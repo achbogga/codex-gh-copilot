@@ -1,0 +1,26 @@
+{
+  "validated_at": "2026-12-01T16:54:23.239061+00:00",
+  "cause": "The screenshot shows faint SGR 2 tool output against a white macOS Terminal background. Native tool previews deliberately use DIM, which made secondary output unreadable.",
+  "fix": "GNU Screen renders faint text at normal intensity with attrcolor d \"-d\"; application foreground colors and other attributes are retained.",
+  "live_screens_updated": 5,
+  "application_input_sent": false,
+  "native_processes_restarted_for_color_fix": false,
+  "persists_in_screenrc": true,
+  "appearance_refreshed_on_future_updates": true,
+  "validation": {
+    "screen_session_checks": 29,
+    "real_screen_input_and_appearance_checks": 4,
+    "total": 33,
+    "failed": 0,
+    "normal_text_unchanged": true,
+    "blue_and_red_colors_preserved": true,
+    "bold_underline_and_reverse_preserved_when_combined_with_dim": true,
+    "dim_attribute_removed": true,
+    "no_input_forwarded_to_application": true,
+    "copy_search_and_unicode_input_regressions_passed": true
+  },
+  "visual_confirmation": "Awaiting optional user feedback from the Mac terminal.",
+  "screenshot_and_private_backups_outside_repository": true,
+  "screen_version_tested": "4.09.01",
+  "screen_attribute_documentation": "https://www.gnu.org/software/screen/manual/html_node/Attrcolor.html"
+}
