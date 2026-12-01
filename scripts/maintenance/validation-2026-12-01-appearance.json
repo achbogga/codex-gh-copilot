@@ -19,8 +19,9 @@
     "no_input_forwarded_to_application": true,
     "copy_search_and_unicode_input_regressions_passed": true
   },
-  "visual_confirmation": "Awaiting optional user feedback from the Mac terminal.",
+  "visual_confirmation": "User confirmed the updated output is readable in their Mac terminal, and later preferred al_backfill as the readability reference.",
   "screenshot_and_private_backups_outside_repository": true,
   "screen_version_tested": "4.09.01",
-  "screen_attribute_documentation": "https://www.gnu.org/software/screen/manual/html_node/Attrcolor.html"
+  "screen_attribute_documentation": "https://www.gnu.org/software/screen/manual/html_node/Attrcolor.html",
+  "visual_confirmed_at": "2026-12-01T17:08:29.153087+00:00"
 }

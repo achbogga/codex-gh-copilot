@@ -1,0 +1,74 @@
+{
+  "validated_at": "2026-12-01T17:22:27.197502+00:00",
+  "status": "updated-controller-pending",
+  "runtime": {
+    "codex": "0.172.0",
+    "copilot_cli": "1.0.118",
+    "copilot_sdk": "2.0.5",
+    "node": "22.23.5"
+  },
+  "sdk_package": "@microsoft/copilot-sdk",
+  "upstream_head": "214b9007dd7e957532820137d670bad2f07414e2",
+  "upstream_commits_merged_since_previous_update": 271,
+  "validation": {
+    "bridge_native_official_runtime_checks": 183,
+    "maintenance_and_dashboard_checks": 196,
+    "updater_checks": 23,
+    "total_fresh_checks": 402,
+    "failed": 0,
+    "skipped": 0,
+    "cached_native_selection_regressions": 5,
+    "native_selection_regressions_reused_from_verified_bundle": true
+  },
+  "runtime_verification": {
+    "immutable_version_directories": true,
+    "codex_sha512_verified": true,
+    "copilot_sha256_verified": true,
+    "full_codex_bundle_and_code_mode_host_preserved": true,
+    "installed_native_and_companion_hashes_match_verified_bundle": true,
+    "managed_codex_entries_updated": 3,
+    "old_running_executables_overwritten": false,
+    "release_notice_cache_refreshed": true
+  },
+  "appearance": {
+    "validation_report": "scripts/maintenance/validation-2026-12-01-appearance.json",
+    "screens_fixed_live": 5,
+    "user_confirmed_readable": true,
+    "application_input_sent_for_appearance": false
+  },
+  "session_verification": {
+    "original_screens": 5,
+    "worker_sessions_verified": 4,
+    "restored_idle_or_blocked_sessions": 2,
+    "interrupted_working_sessions_continued": 2,
+    "same_exact_native_threads_and_windows": true,
+    "models_reasoning_goal_ids_and_budgets_preserved": true,
+    "no_concurrent_thread_writers_started": true,
+    "worker_native_node_copilot_executables_verified": true,
+    "seat_models_in_each_worker_catalog": 17,
+    "worker_fresh_tool_results_after_reload": {
+      "ci_checks": 59,
+      "al_backfill": 2
+    },
+    "controller_handoff_scheduled": true,
+    "controller_handoff_verified": false,
+    "total_sessions_verified_on_updated_frontend": 4,
+    "controller_model_reasoning_and_completed_goal_preserved": false
+  },
+  "pending_input_handling": {
+    "worker_reload_initially_deferred_for_native_question": true,
+    "worker_question_no_longer_pending_before_selective_reload": true,
+    "worker_question_dismissed_by_maintenance": false,
+    "unrelated_input_overwritten": false,
+    "credentials_changed": false,
+    "obsolete_controller_maintenance_question_withdrawn": true
+  },
+  "dashboard_verification": {
+    "actual_cxf_top_json_launcher_passed": true,
+    "all_five_current_screens_identified": true,
+    "actual_cxf_top_table_launcher_passed": true
+  },
+  "upstream_contained_in_fork_head": true,
+  "private_reports_goals_credentials_captures_and_histories_outside_repository": true,
+  "state_note": "States were checked at reload and process verification. Subsequent user activity is left untouched. The controlling maintenance thread reloads last after this turn completes."
+}
