@@ -1,0 +1,4 @@
+[color "diff"]
+    # Match the GitHub theme's native Codex patch rows in a 256-color terminal.
+    old = 236 224
+    new = 236 194

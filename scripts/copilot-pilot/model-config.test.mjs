@@ -7,6 +7,7 @@ import { model } from "./anthropic-fixtures.mjs";
 import {
   modelArguments,
   catalogArguments,
+  defaultHostReasoning,
   reasoningForModel,
   modelCompactLimit,
 } from "./model-config.mjs";
@@ -26,11 +27,17 @@ test("newly advertised Sol and Astra 6.2 remain selectable with full per-model l
     assert.equal(entry.context_window, 1050000);
     assert.equal(entry.max_context_window, 1050000);
     assert.equal(entry.default_reasoning_level, "max");
+    assert.ok(!entry.supported_reasoning_levels.some(({ effort }) => effort === "ultra"));
     assert.equal(entry.visibility, "list");
     assert.equal(entry.auto_compact_token_limit, 619900);
     assert.equal(entry.comp_hash, catalog.models[0].comp_hash);
   }
   assert.ok(!args.some(arg => arg.startsWith("model_context_window=")));
+  assert.equal(await defaultHostReasoning(models[1]), "max");
+  await assert.rejects(
+    catalogArguments(models, models[1], "ultra", join(dir, "unavailable.json")),
+    /Codex Ultra mode is unavailable/,
+  );
   const containerArgs = await catalogArguments(models, models[2], "max",
     join(dir, "container-catalog.json"), "/transport/models.json");
   assert.ok(containerArgs.includes('model_catalog_json="/transport/models.json"'));

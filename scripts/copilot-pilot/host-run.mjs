@@ -9,7 +9,11 @@ import { listModels, startBridge } from "./bridge.mjs";
 import { codexInvocation } from "./run.mjs";
 import { createSdkTransport } from "./sdk-transport.mjs";
 import { runUpdate, updateArguments } from "./update-command.mjs";
-import { catalogArguments, reasoningForModel } from "./model-config.mjs";
+import {
+  catalogArguments,
+  defaultHostModel,
+  defaultHostReasoning,
+} from "./model-config.mjs";
 import { controlArguments, runControl } from "./control-command.mjs";
 import {
   efficiencyArguments,
@@ -58,8 +62,8 @@ export function splitHostArguments(args) {
 
 export async function runHost({
   directory = process.cwd(),
-  model = "gpt-6.1-sol",
-  reasoning = "max",
+  model = defaultHostModel,
+  reasoning,
   codexBin = "codex",
   copilotBin = "copilot",
   stateDir = join(homedir(), ".codex-copilot-pilot", "codex-home"),
@@ -89,11 +93,13 @@ export async function runHost({
       runtimeModelIds: sdk.models?.map((entry) => entry.id) ?? [],
     });
     if (modelsOnly) {
-      const summary = models.map((entry) => ({
-        id: entry.id,
-        context: entry.capabilities.limits.max_context_window_tokens,
-        reasoning: reasoningForModel(entry) ?? "budgeted thinking",
-      }));
+      const summary = await Promise.all(
+        models.map(async (entry) => ({
+          id: entry.id,
+          context: entry.capabilities.limits.max_context_window_tokens,
+          reasoning: (await defaultHostReasoning(entry)) ?? "budgeted thinking",
+        })),
+      );
       console.log(
         json
           ? JSON.stringify(summary, null, 2)
@@ -112,7 +118,12 @@ export async function runHost({
       throw new Error(
         "The selected Copilot model is not enabled for a supported streaming tool protocol.",
       );
-    reasoningForModel(selected, reasoning);
+    const catalog = await catalogArguments(
+      models,
+      selected,
+      reasoning ?? (await defaultHostReasoning(selected)),
+      join(transportDir, "models.json"),
+    );
     const localToken = randomBytes(32).toString("hex");
     bridge = await startBridge({
       getToken: async () => "sdk-owned",
@@ -136,12 +147,7 @@ export async function runHost({
         )
           ? []
           : ["--yolo"]),
-        ...(await catalogArguments(
-          models,
-          selected,
-          reasoning,
-          join(transportDir, "models.json"),
-        )),
+        ...catalog,
         ...(await efficiencyArguments(state, {
           environmentKeys: Object.keys(environment),
         })),
@@ -258,7 +264,7 @@ async function main() {
   }
   if (values.help) {
     console.log(
-      "Usage: cxf [-C DIRECTORY] [-m ID] [--reasoning max] [-- CODEX_ARGS]\n       cxf top [--once | --json | --read-only]\n       cxf models [--json]\n       cxf update [--check | --show]\n       cxf efficiency [on | off | status]\nUse /model inside Codex to switch between the models advertised by your seat. Each model uses its full context and strongest supported reasoning. Default: GPT-6.1 Sol/max, YOLO, full exported environment, home and PATH access. For container isolation use codex-copilot-docker.",
+      "Usage: cxf [-C DIRECTORY] [-m ID] [--reasoning LEVEL] [-- CODEX_ARGS]\n       cxf top [--once | --json | --read-only]\n       cxf models [--json]\n       cxf update [--check | --show]\n       cxf efficiency [on | off | status]\nUse /model inside Codex to switch between the models advertised by your seat. Default: GPT-6.2 Sol with native Ultra delegation when supported, YOLO, full exported environment, home and PATH access. For container isolation use codex-copilot-docker.",
     );
     return;
   }

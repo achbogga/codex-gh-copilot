@@ -8,7 +8,7 @@ import { parseArgs } from "node:util";
 import { listModels, startBridge } from "./bridge.mjs";
 import { codexInvocation } from "./run.mjs";
 import { createSdkTransport } from "./sdk-transport.mjs";
-import { catalogArguments, reasoningForModel } from "./model-config.mjs";
+import { catalogArguments } from "./model-config.mjs";
 import { efficiencyArguments, enabled } from "./efficiency/config.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -105,7 +105,6 @@ async function main() {
       throw new Error(
         "The selected Copilot model is not enabled for a supported streaming tool protocol.",
       );
-    reasoningForModel(model, values.reasoning);
     const token = randomBytes(32).toString("hex");
     bridge = await startBridge({
       getToken: async () => "sdk-owned",

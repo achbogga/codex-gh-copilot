@@ -34,12 +34,12 @@ test("cxf forwards native commands and preserves both current and previous alias
 });
 
 const model = {
-  id: "test-model",
+  id: "gpt-6.2-sol",
   policy: { state: "enabled" },
   model_picker_enabled: true,
   supported_endpoints: ["/responses"],
   capabilities: {
-    supports: { tool_calls: true, streaming: true, reasoning_effort: ["max"] },
+    supports: { tool_calls: true, streaming: true, reasoning_effort: ["xhigh", "max"] },
     limits: { max_context_window_tokens: 1050000, max_prompt_tokens: 922000 },
   },
 };
@@ -68,6 +68,8 @@ test(
 const fs = require('node:fs'), cp = require('node:child_process'), path = require('node:path');
 const args = process.argv.slice(2);
 const settings = args.filter((_, i) => args[i - 1] === '-c');
+const catalogPath = JSON.parse(settings.find(value => value.startsWith('model_catalog_json=')).slice('model_catalog_json='.length));
+const selectedModel = JSON.parse(fs.readFileSync(catalogPath, 'utf8')).models[0];
 fs.writeFileSync(path.join(process.env.HOME, 'result.json'), JSON.stringify({
   cwd: process.cwd(), home: process.env.HOME,
   tool: cp.execFileSync('host-test-tool', {encoding:'utf8'}),
@@ -78,6 +80,10 @@ fs.writeFileSync(path.join(process.env.HOME, 'result.json'), JSON.stringify({
   sandbox: args[args.indexOf('--sandbox') + 1],
   approvals: args.includes('--ask-for-approval'),
   environmentPolicy: settings.find(value => value.startsWith('shell_environment_policy=')),
+  model: settings.find(value => value.startsWith('model=')),
+  reasoning: settings.find(value => value.startsWith('model_reasoning_effort=')),
+  ultraPreset: selectedModel.supported_reasoning_levels.find(({ effort }) => effort === 'ultra')?.effort,
+  wireEffort: selectedModel.multi_agent_reasoning_effort,
 }));
 process.exit(7);
 `,
@@ -97,7 +103,6 @@ process.exit(7);
       directory,
       codexBin,
       stateDir,
-      model: model.id,
       environment,
       args: ["--yolo"],
       connect: async (options) => {
@@ -131,6 +136,10 @@ process.exit(7);
         approvals: false,
         environmentPolicy:
           'shell_environment_policy={inherit="all",ignore_default_excludes=true}',
+        model: 'model="gpt-6.2-sol"',
+        reasoning: 'model_reasoning_effort="ultra"',
+        ultraPreset: "ultra",
+        wireEffort: "xhigh",
       },
     );
     assert.equal(closed, true);

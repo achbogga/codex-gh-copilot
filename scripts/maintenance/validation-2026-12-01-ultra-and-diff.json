@@ -1,0 +1,37 @@
+{
+  "validated_at": "2026-12-01T18:25:36.794350+00:00",
+  "cxf_default": {
+    "model": "gpt-6.2-sol",
+    "native_reasoning": "ultra",
+    "native_multi_agent_version": "v2",
+    "inference_effort": "xhigh",
+    "advertised_context_tokens": 1050000,
+    "live_launch_verified": true,
+    "live_native_child_tool_and_report_verified": true,
+    "provider_requests_verified": 5,
+    "provider_responses_http_200": 5
+  },
+  "validation": {
+    "bridge_native_official_runtime_checks": 183,
+    "failed": 0,
+    "skipped": 0
+  },
+  "light_diff_palette": {
+    "reference_native_added_background_index": 194,
+    "reference_native_deleted_background_index": 224,
+    "missing_terminal_background_default_indices": [
+      22,
+      52
+    ],
+    "current_native_theme_verified_in_al_backfill_review_and_lance_migration": true,
+    "github_theme_persisted_in_both_homes": true,
+    "personal_live_theme_change_queued_until_idle": true,
+    "ci_checks_live_preview_queued_until_idle": true,
+    "git_palette_recorded_in_user_config": true,
+    "git_palette_effective_in_all_five_original_workspaces": true,
+    "isolated_real_screen_native_theme_preview_matches_reference": true,
+    "isolated_real_screen_git_diff_pager_matches_reference": true,
+    "piped_git_diff_remains_uncolored": true,
+    "user_threads_restarted_for_followup": 0
+  }
+}

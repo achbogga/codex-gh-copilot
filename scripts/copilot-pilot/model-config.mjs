@@ -1,6 +1,12 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { usesMessages } from "./anthropic-request.mjs";
 
+const bundledModelsPath = new URL(
+  "../../codex-rs/models-manager/models.json",
+  import.meta.url,
+);
+export const defaultHostModel = "gpt-6.2-sol";
+
 export function modelInputLimit(model) {
   const limits = model.capabilities?.limits ?? {};
   return Math.min(
@@ -36,6 +42,29 @@ export function reasoningForModel(model, requested = "max") {
   throw new Error(`Unsupported reasoning effort ${requested} for ${model.id}.`);
 }
 
+function nativeUltraPreset(known, efforts) {
+  // Ultra is a Codex delegation mode. Codex resolves it to the bundled
+  // multi-agent effort before it makes an inference request.
+  if (
+    known?.multi_agent_version !== "v2" ||
+    !efforts.includes(known.multi_agent_reasoning_effort)
+  )
+    return undefined;
+  return known.supported_reasoning_levels.find(
+    ({ effort }) => effort === "ultra",
+  );
+}
+
+export async function defaultHostReasoning(model) {
+  if (model.id === defaultHostModel) {
+    const bundled = JSON.parse(await readFile(bundledModelsPath, "utf8"));
+    const known = bundled.models.find(({ slug }) => slug === model.id);
+    const efforts = model.capabilities.supports.reasoning_effort ?? [];
+    if (nativeUltraPreset(known, efforts)) return "ultra";
+  }
+  return reasoningForModel(model);
+}
+
 export async function catalogArguments(
   models,
   selected,
@@ -43,12 +72,7 @@ export async function catalogArguments(
   catalogPath,
   visibleCatalogPath = catalogPath,
 ) {
-  const bundled = JSON.parse(
-    await readFile(
-      new URL("../../codex-rs/models-manager/models.json", import.meta.url),
-      "utf8",
-    ),
-  );
+  const bundled = JSON.parse(await readFile(bundledModelsPath, "utf8"));
   const prompt = await readFile(
     new URL("../../codex-rs/models-manager/prompt.md", import.meta.url),
     "utf8",
@@ -57,6 +81,7 @@ export async function catalogArguments(
     const limits = model.capabilities.limits;
     const efforts = model.capabilities.supports.reasoning_effort ?? [];
     const known = bundled.models.find((entry) => entry.slug === model.id);
+    const ultra = nativeUltraPreset(known, efforts);
     return {
       ...(known ?? {
         shell_type: "unified_exec",
@@ -78,10 +103,12 @@ export async function catalogArguments(
       // destination needs compaction. This also migrates old GPT hash "3000".
       comp_hash: "copilot-pilot/portable-session-v3",
       default_reasoning_level: reasoningForModel(model) ?? null,
-      supported_reasoning_levels: efforts.map((effort) => ({
-        effort,
-        description: effort,
-      })),
+      supported_reasoning_levels: [
+        ...efforts
+          .filter((effort) => effort !== "ultra")
+          .map((effort) => ({ effort, description: effort })),
+        ...(ultra ? [ultra] : []),
+      ],
       visibility: "list",
       supported_in_api: true,
       priority: model.id === selected.id ? 0 : priority + 1,
@@ -100,6 +127,14 @@ export async function catalogArguments(
         : ["text"],
     };
   });
+  const selectedEntry = entries.find(({ slug }) => slug === selected.id);
+  if (
+    reasoning === "ultra" &&
+    !selectedEntry.supported_reasoning_levels.some(({ effort }) => effort === "ultra")
+  )
+    throw new Error(`Codex Ultra mode is unavailable for ${selected.id}.`);
+  const selectedEffort =
+    reasoning === "ultra" ? reasoning : reasoningForModel(selected, reasoning) ?? "none";
   await writeFile(catalogPath, JSON.stringify({ models: entries }), {
     mode: 0o600,
   });
@@ -107,7 +142,7 @@ export async function catalogArguments(
     "-c",
     `model_catalog_json=${JSON.stringify(visibleCatalogPath)}`,
     "-c",
-    `model_reasoning_effort=${JSON.stringify(reasoningForModel(selected, reasoning) ?? "none")}`,
+    `model_reasoning_effort=${JSON.stringify(selectedEffort)}`,
     "-c",
     'model_auto_compact_token_limit_scope="total"',
   ];
@@ -166,12 +201,7 @@ export async function modelArguments(
       ),
     };
   } else if (model.id.startsWith("gpt-")) {
-    const bundled = JSON.parse(
-      await readFile(
-        new URL("../../codex-rs/models-manager/models.json", import.meta.url),
-        "utf8",
-      ),
-    );
+    const bundled = JSON.parse(await readFile(bundledModelsPath, "utf8"));
     metadata = bundled.models.find((entry) => entry.slug === model.id);
   }
   if (metadata) {
