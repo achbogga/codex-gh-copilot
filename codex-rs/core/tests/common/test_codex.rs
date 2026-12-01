@@ -173,6 +173,7 @@ pub fn environment_config_for_selection(
         windows_sandbox_type: permissions.windows_sandbox_type,
         use_legacy_landlock: config.features.use_legacy_landlock(),
         exec_policy: None,
+        plugins: Default::default(),
         mcp_policy: None,
         network_policy: None,
         selected_capability_roots: Vec::new(),
@@ -824,7 +825,7 @@ impl TestCodexBuilder {
         #[cfg(not(target_os = "linux"))]
         let codex_linux_sandbox_exe = None;
         let local_runtime_paths = codex_exec_server::ExecServerRuntimeOptions::new(
-            std::env::current_exe()?,
+            crate::exec_server_helper_exe()?,
             codex_linux_sandbox_exe,
         )?;
         let environment_manager = Arc::new(if include_local_environment {

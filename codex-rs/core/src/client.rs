@@ -71,6 +71,7 @@ use codex_api::SseTelemetry;
 use codex_api::StreamOptions;
 use codex_api::TransportError;
 use codex_api::WebsocketTelemetry;
+pub use codex_api::X_CODEX_TURN_METADATA_HEADER;
 use codex_api::auth_header_telemetry;
 use codex_api::build_session_headers;
 use codex_api::create_text_param_for_request;
@@ -159,6 +160,7 @@ use codex_model_provider_info::ModelProviderInfo;
 use codex_model_provider_info::OPENAI_PROVIDER_NAME;
 use codex_model_provider_info::WireApi;
 use codex_protocol::error::CodexErr;
+use codex_protocol::error::CodexErrKind;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::Result;
 use codex_response_debug_context::extract_response_debug_context;
@@ -171,7 +173,6 @@ pub const OPENAI_BETA_HEADER: &str = "OpenAI-Beta";
 pub const X_CODEX_INSTALLATION_ID_HEADER: &str = "x-codex-installation-id";
 pub const X_CODEX_ROUTING_HINT_HEADER: &str = "x-codex-routing-hint";
 pub const X_CODEX_TURN_STATE_HEADER: &str = "x-codex-turn-state";
-pub const X_CODEX_TURN_METADATA_HEADER: &str = "x-codex-turn-metadata";
 pub const X_CODEX_PARENT_THREAD_ID_HEADER: &str = "x-codex-parent-thread-id";
 pub const X_CODEX_WINDOW_ID_HEADER: &str = "x-codex-window-id";
 pub const X_OPENAI_MEMGEN_REQUEST_HEADER: &str = "x-openai-memgen-request";
@@ -343,6 +344,9 @@ impl RequestRouteTelemetry {
     }
 }
 
+/// Installed on the reviewer using the reviewed thread’s MAv2 review settings.
+pub(crate) struct QuoteGuardianReplies;
+
 /// A session-scoped client for model-provider API calls.
 ///
 /// This holds configuration and state that should be shared across turns within a Codex session
@@ -356,6 +360,7 @@ impl RequestRouteTelemetry {
 /// call site.
 #[derive(Debug, Clone)]
 pub struct ModelClient {
+    quote_guardian_replies: bool,
     usage_attribution_policy: UsageAttributionPolicy,
     state: Arc<ModelClientState>,
     agent_identity_policy: AgentIdentityAuthPolicy,
@@ -684,6 +689,7 @@ impl ModelClient {
             && !crate::guardian::is_basic_session_source(&session_source)
             && !memory_consolidation;
         Self {
+            quote_guardian_replies: false,
             state: Arc::new(ModelClientState {
                 thread_id,
                 context_ids,
@@ -870,20 +876,23 @@ impl ModelClient {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = websocket_session;
     }
 
-    pub(crate) fn force_http_fallback(
-        &self,
-        session_telemetry: &SessionTelemetry,
-        _model_info: &ModelInfo,
-    ) -> bool {
+    fn force_http_fallback(&self, session_telemetry: &SessionTelemetry, err: &CodexErr) -> bool {
         let websocket_enabled = self.responses_websocket_enabled();
         let activated =
             websocket_enabled && !self.state.disable_websockets.swap(true, Ordering::Relaxed);
         if activated {
-            warn!("falling back to HTTP");
+            let reason: &'static str = CodexErrKind::from(err).into();
+            let http_status_code = err.http_status_code_value();
+            warn!(reason, http_status_code, "falling back to HTTP");
+            let status = http_status_code.map(|code| code.to_string());
             session_telemetry.counter(
                 "codex.transport.fallback_to_http",
                 /*inc*/ 1,
-                &[("from_wire_api", "responses_websocket")],
+                &[
+                    ("from_wire_api", "responses_websocket"),
+                    ("reason", reason),
+                    ("http_status_code", status.as_deref().unwrap_or("none")),
+                ],
             );
         }
 
@@ -1365,6 +1374,14 @@ impl ModelClient {
                 }
             }
         }
+        // Project only the request copy. Reviewer history keeps native IDs for deduplication.
+        if self.quotes_guardian_replies() {
+            for item in &mut input {
+                if let Some(output) = codex_guardian_context::subagent_reply_output(item) {
+                    *item = output;
+                }
+            }
+        }
         let client_metadata = responses_metadata.client_metadata(include_internal);
         let request = ResponsesApiRequest {
             model: model_info.slug.clone(),
@@ -1505,6 +1522,16 @@ impl ModelClient {
             .filter(|config| config.model == model && self.uses_codex_backend(auth))
             .map(|config| config.headers.clone())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn with_guardian_reply_rendering(mut self, enabled: bool) -> Self {
+        self.quote_guardian_replies =
+            enabled && crate::guardian::is_basic_session_source(&self.state.session_source);
+        self
+    }
+
+    pub(crate) fn quotes_guardian_replies(&self) -> bool {
+        self.quote_guardian_replies
     }
 
     fn uses_codex_backend(&self, auth: Option<&CodexAuth>) -> bool {
@@ -1936,10 +1963,13 @@ impl ModelClientSession {
                 .await
             {
                 Ok(_) => return Ok(()),
-                Err(ApiError::Transport(TransportError::Http { status, .. }))
+                Err(err @ ApiError::Transport(TransportError::Http { status, .. }))
                     if status == StatusCode::UPGRADE_REQUIRED =>
                 {
-                    self.try_switch_fallback_transport(session_telemetry, model_info);
+                    self.try_switch_fallback_transport(
+                        session_telemetry,
+                        &provider.map_api_error(err),
+                    );
                     return Ok(());
                 }
                 Err(ApiError::Transport(unauthorized_transport))
@@ -2438,9 +2468,13 @@ impl ModelClientSession {
                 .await
             {
                 Ok(_) => {}
-                Err(ApiError::Transport(TransportError::Http { status, .. }))
+                Err(err @ ApiError::Transport(TransportError::Http { status, .. }))
                     if status == StatusCode::UPGRADE_REQUIRED =>
                 {
+                    self.try_switch_fallback_transport(
+                        session_telemetry,
+                        &provider.map_api_error(err),
+                    );
                     return Ok(WebsocketStreamOutcome::FallbackToHttp);
                 }
                 Err(ApiError::Transport(unauthorized_transport))
@@ -2805,7 +2839,7 @@ impl ModelClientSession {
                     match event {
                         Ok(ResponseEvent::Completed { .. }) => break,
                         Err(err) if err.requires_http_fallback() => {
-                            self.try_switch_fallback_transport(session_telemetry, model_info);
+                            self.try_switch_fallback_transport(session_telemetry, &err);
                             break;
                         }
                         Err(err) => return Err(err),
@@ -2814,10 +2848,7 @@ impl ModelClientSession {
                 }
                 Ok(())
             }
-            Ok(WebsocketStreamOutcome::FallbackToHttp) => {
-                self.try_switch_fallback_transport(session_telemetry, model_info);
-                Ok(())
-            }
+            Ok(WebsocketStreamOutcome::FallbackToHttp) => Ok(()),
             Err(err) => Err(err),
         }
     }
@@ -2886,9 +2917,7 @@ impl ModelClientSession {
                         .await?
                     {
                         WebsocketStreamOutcome::Stream(stream) => return Ok(*stream),
-                        WebsocketStreamOutcome::FallbackToHttp => {
-                            self.try_switch_fallback_transport(session_telemetry, model_info);
-                        }
+                        WebsocketStreamOutcome::FallbackToHttp => {}
                     }
                 }
 
@@ -2911,18 +2940,13 @@ impl ModelClientSession {
 
     /// Permanently disables WebSockets for this Codex session and resets WebSocket state.
     ///
-    /// This is used after exhausting the provider retry budget, to force subsequent requests onto
-    /// the HTTP transport.
-    ///
     /// Returns `true` if this call activated fallback, or `false` if fallback was already active.
     pub(crate) fn try_switch_fallback_transport(
         &mut self,
         session_telemetry: &SessionTelemetry,
-        model_info: &ModelInfo,
+        err: &CodexErr,
     ) -> bool {
-        let activated = self
-            .client
-            .force_http_fallback(session_telemetry, model_info);
+        let activated = self.client.force_http_fallback(session_telemetry, err);
         self.websocket_session = WebsocketSession::default();
         activated
     }

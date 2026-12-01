@@ -6,7 +6,9 @@ use std::sync::Arc;
 use color_eyre::eyre::OptionExt;
 use color_eyre::eyre::Result;
 use image::DynamicImage;
+use image::ImageError;
 use image::ImageFormat;
+use image::error::LimitErrorKind;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Stylize;
@@ -17,6 +19,14 @@ use crate::pets::ImageProtocol;
 use crate::transcript_image::ImagePlacement;
 use crate::transcript_image::TranscriptImage;
 use crate::transcript_image::terminal_cell_size;
+
+mod jpeg;
+
+#[cfg(test)]
+#[path = "sidebar_image_tests.rs"]
+mod tests;
+
+const MAX_PREVIEW_EDGE: u32 = 768;
 
 #[derive(Debug)]
 pub(crate) enum DocumentContent {
@@ -61,16 +71,28 @@ impl SidebarImage {
             .ok_or_eyre("Unsupported image format")?;
         let mut limits = image::Limits::default();
         limits.max_alloc = Some(32 * 1024 * 1024);
-        let image = crate::image_decode::decode_oriented(reader, limits)?;
-        let (width, height) = (image.width(), image.height());
+        let (image, (width, height)) =
+            match crate::image_decode::decode_oriented(reader, limits.clone()) {
+                Ok(image) => {
+                    let size = (image.width(), image.height());
+                    (image, size)
+                }
+                Err(ImageError::Limits(error))
+                    if format == ImageFormat::Jpeg
+                        && error.kind() == LimitErrorKind::InsufficientMemory =>
+                {
+                    jpeg::decode_scaled(bytes, limits).ok_or(ImageError::Limits(error))?
+                }
+                Err(error) => return Err(error.into()),
+            };
         Ok(Self {
             label: format!(
                 "{} · {width} × {height}",
                 format.extensions_str()[0].to_ascii_uppercase()
             ),
             source_size: (width, height),
-            raster: if width > 768 || height > 768 {
-                image.thumbnail(768, 768)
+            raster: if image.width() > MAX_PREVIEW_EDGE || image.height() > MAX_PREVIEW_EDGE {
+                image.thumbnail(MAX_PREVIEW_EDGE, MAX_PREVIEW_EDGE)
             } else {
                 image
             },
@@ -88,7 +110,7 @@ impl SidebarImage {
         let available_rows = area.height.saturating_sub(1 + u16::from(area.height > 2));
         // tmux uses Kitty's virtual placements. The shared placeholder renderer
         // currently emits row marks for up to six rows.
-        let rows = if crate::tui::tmux_fullscreen_image_base().is_some() {
+        let rows = if crate::tui::fullscreen_virtual_image_base().is_some() {
             available_rows.min(6)
         } else {
             available_rows

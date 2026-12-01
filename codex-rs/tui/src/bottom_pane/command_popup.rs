@@ -1,3 +1,6 @@
+use std::cmp::Reverse;
+use std::collections::HashMap;
+
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::widgets::WidgetRef;
@@ -11,15 +14,20 @@ use super::selection_popup_common::GenericDisplayRow;
 use super::selection_popup_common::measure_rows_height_with_col_width_mode;
 use super::selection_popup_common::render_rows_with_col_width_mode;
 use super::slash_commands::BuiltinCommandFlags;
+use super::slash_commands::CommandMatch;
 use super::slash_commands::ServiceTierCommand;
 use super::slash_commands::SlashCommandItem;
-use super::slash_commands::commands_for_input;
+use super::slash_commands::commands_for_popup;
+use super::slash_commands::match_command_name;
 use crate::slash_command::SlashCommand;
 
 // Hide alias commands in the default popup list so each unique action appears once.
 // `quit` is an alias of `exit`, and `btw` is an alias of `side`, so we skip
 // those aliases here.
-const ALIAS_COMMANDS: &[SlashCommand] = &[SlashCommand::Quit, SlashCommand::Btw];
+const ALIAS_COMMANDS: &[(SlashCommand, SlashCommand)] = &[
+    (SlashCommand::Quit, SlashCommand::Exit),
+    (SlashCommand::Btw, SlashCommand::Side),
+];
 const COMMAND_COLUMN_WIDTH: ColumnWidthConfig = ColumnWidthConfig::new(
     ColumnWidthMode::AutoAllRows,
     /*name_column_width*/ None,
@@ -76,26 +84,39 @@ impl From<CommandPopupFlags> for BuiltinCommandFlags {
 }
 
 impl CommandPopup {
+    /// Stable sorting keeps menu order for ties. Filtering still prioritizes exact matches
+    /// and available commands.
+    pub(super) fn with_frequencies(mut self, mut frequencies: HashMap<String, usize>) -> Self {
+        for (alias, primary) in ALIAS_COMMANDS {
+            let count = frequencies
+                .get(alias.command())
+                .copied()
+                .unwrap_or_default()
+                + frequencies
+                    .get(primary.command())
+                    .copied()
+                    .unwrap_or_default();
+            frequencies.insert(alias.command().to_owned(), count);
+            frequencies.insert(primary.command().to_owned(), count);
+        }
+        self.commands.sort_by_key(|item| {
+            Reverse(frequencies.get(item.command()).copied().unwrap_or_default())
+        });
+        self
+    }
+
     pub(crate) fn new(
         flags: CommandPopupFlags,
         service_tier_commands: Vec<ServiceTierCommand>,
     ) -> Self {
         // Keep built-in availability in sync with the composer.
-        let commands = commands_for_input(
-            BuiltinCommandFlags {
-                side_conversation_active: false,
-                ..flags.into()
-            },
-            &service_tier_commands,
-        )
-        .into_iter()
-        .filter_map(|command| match command {
-            SlashCommandItem::Builtin(cmd) => (!cmd.command().starts_with("debug")
-                && cmd != SlashCommand::Apps)
-                .then_some(CommandItem::Builtin(cmd)),
-            SlashCommandItem::ServiceTier(command) => Some(CommandItem::ServiceTier(command)),
-        })
-        .collect();
+        let commands = commands_for_popup(flags.into(), &service_tier_commands)
+            .into_iter()
+            .map(|command| match command {
+                SlashCommandItem::Builtin(cmd) => CommandItem::Builtin(cmd),
+                SlashCommandItem::ServiceTier(command) => CommandItem::ServiceTier(command),
+            })
+            .collect();
         Self {
             disconnected: flags.disconnected,
             command_filter: None,
@@ -136,7 +157,16 @@ impl CommandPopup {
         }
         self.command_filter = Some(filter.to_owned());
         self.state.reset();
-        self.state.clamp_selection(self.filtered_items().len());
+        let items = self.filtered_items();
+        // Shutdown commands require a full name or explicit navigation.
+        if let Some(CommandItem::Builtin(
+            cmd @ (SlashCommand::Exit | SlashCommand::Quit | SlashCommand::Logout),
+        )) = items.first()
+            && !filter.eq_ignore_ascii_case(cmd.command())
+        {
+            return;
+        }
+        self.state.clamp_selection(items.len());
     }
 
     /// Determine the preferred height of the popup for a given width.
@@ -153,15 +183,14 @@ impl CommandPopup {
         )
     }
 
-    /// Compute exact/prefix matches over built-in commands and user prompts,
-    /// paired with optional highlight indices. Preserves the original
-    /// presentation order for built-ins and prompts.
+    /// Preserve usage order within each match tier and compute highlight indices.
     fn filtered(&self) -> Vec<(CommandItem, Option<Vec<usize>>)> {
         let filter = self.command_filter.as_deref().unwrap_or_default();
         let mut out: Vec<(CommandItem, Option<Vec<usize>>)> = Vec::new();
         if filter.is_empty() {
             for command in self.commands.iter() {
-                if matches!(command, CommandItem::Builtin(cmd) if ALIAS_COMMANDS.contains(cmd)) {
+                if matches!(command, CommandItem::Builtin(cmd) if ALIAS_COMMANDS.iter().any(|(alias, _)| alias == cmd))
+                {
                     continue;
                 }
                 if self.unavailable_reason(command).is_some() {
@@ -174,37 +203,16 @@ impl CommandPopup {
 
         let filter_lower = filter.to_lowercase();
         let filter_chars = filter.chars().count();
-        let mut exact: Vec<(CommandItem, Option<Vec<usize>>)> = Vec::new();
-        let mut prefix: Vec<(CommandItem, Option<Vec<usize>>)> = Vec::new();
-        let indices_for = |offset| Some((offset..offset + filter_chars).collect());
-
-        let mut push_match =
-            |item: CommandItem, display: &str, name: Option<&str>, name_offset: usize| {
-                let display_lower = display.to_lowercase();
-                let name_lower = name.map(str::to_lowercase);
-                let display_exact = display_lower == filter_lower;
-                let name_exact = name_lower.as_deref() == Some(filter_lower.as_str());
-                if display_exact || name_exact {
-                    let offset = if display_exact { 0 } else { name_offset };
-                    exact.push((item, indices_for(offset)));
-                    return;
-                }
-                let display_prefix = display_lower.starts_with(&filter_lower);
-                let name_prefix = name_lower
-                    .as_ref()
-                    .is_some_and(|name| name.starts_with(&filter_lower));
-                if display_prefix || name_prefix {
-                    let offset = if display_prefix { 0 } else { name_offset };
-                    prefix.push((item, indices_for(offset)));
-                }
+        let mut prefix = Vec::new();
+        for command in &self.commands {
+            let matches = match match_command_name(command.command(), &filter_lower) {
+                Some(CommandMatch::Exact) => &mut out,
+                Some(CommandMatch::Prefix) => &mut prefix,
+                None => continue,
             };
-
-        for command in self.commands.iter() {
-            let display = command.command();
-            push_match(command.clone(), display, None, 0);
+            matches.push((command.clone(), Some((0..filter_chars).collect())));
         }
 
-        out.extend(exact);
         out.extend(prefix);
         if self.side_conversation_active || self.disconnected {
             out.sort_by_key(|(item, _)| self.unavailable_reason(item).is_some());
@@ -364,13 +372,13 @@ mod tests {
         assert!(
             !popup
                 .filtered_items()
-                .contains(&CommandItem::Builtin(SlashCommand::Archive))
+                .contains(&CommandItem::Builtin(SlashCommand::Resume))
         );
 
-        popup.on_composer_text_change("/arch".to_string());
+        popup.on_composer_text_change("/resu".to_string());
         assert_eq!(
             popup.filtered_items(),
-            vec![CommandItem::Builtin(SlashCommand::Archive)]
+            vec![CommandItem::Builtin(SlashCommand::Resume)]
         );
         assert_eq!(popup.selected_item(), None);
 
@@ -634,6 +642,34 @@ mod tests {
         insta::assert_snapshot!(
             "command_popup_filter_reset_after_scroll",
             format!("{buf:?}")
+        );
+    }
+
+    #[test]
+    fn ranked_shutdown_commands_require_explicit_selection() {
+        let mut popup = CommandPopup::new(CommandPopupFlags::default(), Vec::new())
+            .with_frequencies(HashMap::from([("quit".into(), 2), ("btw".into(), 1)]));
+        popup.on_composer_text_change("/".into());
+        assert_eq!(popup.selected_item(), None);
+        assert!(popup.blocks_submit_fallback());
+        let rows = popup.rows_from_matches(popup.filtered());
+        let labels = rows
+            .iter()
+            .take(3)
+            .map(|row| format!("{}{}", row.name_prefix_spans[0].content, row.name))
+            .collect::<Vec<_>>();
+        insta::assert_snapshot!(format!("{labels:?}"), @r#"["  /exit", "  /side", "  /model"]"#);
+        popup.move_down();
+        assert_eq!(
+            popup.selected_item(),
+            Some(CommandItem::Builtin(SlashCommand::Exit))
+        );
+        popup.on_composer_text_change("/logo".into());
+        assert_eq!(popup.selected_item(), None);
+        popup.on_composer_text_change("/logout".into());
+        assert_eq!(
+            popup.selected_item(),
+            Some(CommandItem::Builtin(SlashCommand::Logout))
         );
     }
 

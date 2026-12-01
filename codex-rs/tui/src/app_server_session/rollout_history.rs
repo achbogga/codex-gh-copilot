@@ -92,6 +92,7 @@ impl AppServerSession {
             AskForApproval::from(config.permissions.approval_policy.value()),
             config.approvals_reviewer,
             config.permissions.permission_profile().clone(),
+            /*sandbox*/ None,
             config.permissions.active_permission_profile(),
             super::decode_thread_cwd(&thread.cwd, self.path_convention())?,
             LegacyAppPathString::from_abs_paths(&config.workspace_roots),
@@ -231,26 +232,29 @@ impl AppServerSession {
                 .check_namespace(&self.request_handle, &config.cwd)
                 .await?;
         }
-        let session_config = if matches!(
-            model_settings,
+        let mut launch = super::LaunchOverrides::for_session(&config, self.thread_params_mode());
+        let model = match &model_settings {
+            ResumeModelSettings::Launch { model, .. } => model.as_deref(),
             ResumeModelSettings::RestoreFromThread
-                | ResumeModelSettings::PreserveExistingThread
-                | ResumeModelSettings::PreserveSideConversation
-        ) {
-            config.clone()
-        } else {
-            self.session_config_with_effective_service_tier(&config)
+            | ResumeModelSettings::PreserveExistingThread
+            | ResumeModelSettings::PreserveSideConversation => None,
         };
+        // A catalog default or Fast opt-out here would suppress restoration of the saved tier.
+        launch.service_tier = super::launch_overrides::launch_tier(&config.config_layer_stack)
+            .and_then(|tier| {
+                self.request_service_tier(Some(&tier), model, config.features.get(), local_settings)
+            });
         let mut params = thread_resume_params_from_config(
-            session_config,
+            launch,
+            config.clone(),
             thread_id,
             self.thread_params_mode(),
             self.remote_cwd_override.as_deref(),
-            model_settings,
+            model_settings.clone(),
             permission_overrides,
         );
         if self.thread_params_mode().settings_owner() == ThreadSettingsOwner::Client
-            && model_settings == ResumeModelSettings::OverrideFromCurrentConfig
+            && matches!(model_settings, ResumeModelSettings::Launch { .. })
         {
             params.model_provider = self.explicit_model_provider(&config);
         }
@@ -403,6 +407,8 @@ impl AppServerSession {
             scope,
         )
         .await?;
+        self.restore_saved_chat_title(config.codex_home.as_path(), thread_id, &mut response.thread)
+            .await;
         let fork_parent_title = self
             .fork_parent_title_from_app_server(response.thread.forked_from_id.as_deref())
             .await;

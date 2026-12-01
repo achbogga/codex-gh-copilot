@@ -47,6 +47,7 @@ mod test_support;
 mod timestamp_metadata_tests;
 
 use codex_protocol::ThreadId;
+use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::realtime::RealtimeItem;
 use codex_rollout::ResponseItemEnvelope;
@@ -673,6 +674,13 @@ impl ThreadStore for LocalThreadStore {
         params: LoadThreadHistoryParams,
     ) -> ThreadStoreFuture<'_, StoredThreadHistory> {
         Box::pin(LocalThreadStore::load_history(self, params))
+    }
+
+    fn read_session_meta(
+        &self,
+        params: LoadThreadHistoryParams,
+    ) -> ThreadStoreFuture<'_, SessionMeta> {
+        Box::pin(read_thread::read_session_meta(self, params))
     }
 
     fn load_latest_model_context(
@@ -1344,6 +1352,7 @@ mod tests {
             store,
             params,
             &[user_message_item("legacy-only event"), parent.clone()],
+            /*create_preparation*/ None,
             &mut guard,
         )
         .await
@@ -1885,7 +1894,7 @@ mod tests {
             .await
             .expect_err("indexing must fail");
         first
-            .ensure_no_attached_threads(&[parent])
+            .preflight_delete_threads(&[parent], /*include_fork_references*/ false)
             .await
             .expect("failed creation must not leave an attached rollout");
         assert!(

@@ -22,9 +22,10 @@ fn spawn_startup_thread_start(
     app_server: &AppServerSession,
     local_settings: crate::local_settings::LocalSettings,
     config: Config,
-    launch_choices: crate::app_server_session::StartupLaunchChoices,
+    mut launch_choices: crate::app_server_session::StartupLaunchChoices,
     app_event_tx: AppEventSender,
     worktree: Option<crate::ManagedTuiWorktree>,
+    preference_context: backend_selection::BackendPreferenceContext,
 ) {
     let backend_id = app_server.backend_id();
     let request_handle = app_server.request_handle();
@@ -32,6 +33,14 @@ fn spawn_startup_thread_start(
     let remote_cwd_override = app_server.remote_cwd_override().map(Path::to_path_buf);
     let thread_tool_transport = app_server.thread_tool_transport();
     tokio::spawn(async move {
+        let cloud_environment = if thread_params_mode == crate::ThreadParamsMode::Cloud {
+            preference_context
+                .cloud_environment(&local_settings, &request_handle)
+                .await
+        } else {
+            None
+        };
+        launch_choices.cloud_environment_id = cloud_environment.as_ref().map(|env| env.id.clone());
         let result = crate::app_server_session::start_thread_with_request_handle(
             request_handle,
             &local_settings,
@@ -48,7 +57,11 @@ fn spawn_startup_thread_start(
             }
             Ok(started)
         });
-        app_event_tx.send(AppEvent::StartupThreadStarted { backend_id, result });
+        app_event_tx.send(AppEvent::StartupThreadStarted {
+            backend_id,
+            result,
+            cloud_environment,
+        });
     });
 }
 
@@ -85,7 +98,7 @@ pub(super) fn prepare_fresh_startup_config(
     harness_overrides: &ConfigOverrides,
     environments: &EnvironmentManager,
 ) -> crate::projectless::AppliedDefaults {
-    super::new_session::overlay_new_session_defaults(
+    super::new_session::overlay_startup_defaults(
         config,
         &defaults.config,
         cli_kv_overrides,
@@ -170,7 +183,8 @@ impl App {
     }
 
     pub(super) fn awaiting_side_replay(&self, tui: &tui::Tui) -> bool {
-        self.pending_thread_switch_resets != 0 && self.side_retention_enabled(tui)
+        self.pending_thread_switch_resets != 0
+            && (self.side_retention_enabled(tui) || self.scrollback_side_chats_enabled())
     }
 
     /// Apply queued app events before input can cross a backend or side-chat switch.
@@ -269,6 +283,7 @@ impl App {
         tui: &mut tui::Tui,
         initial_backends: super::backend_sessions::InitialBackendSessions,
         mut config: Config,
+        local_settings: crate::local_settings::LocalSettings,
         statusline_metrics: crate::statusline_metrics::StatuslineMetrics,
         launch_cwd: PathBuf,
         backend_preference_context: backend_selection::BackendPreferenceContext,
@@ -342,8 +357,8 @@ impl App {
             };
         }
         // Adopt actual launch ownership before constructing session-local preferences.
-        startup_try!(tui.prepare_owned_screen(config.tui_fullscreen_transcript));
-        let mut local_settings = crate::local_settings::LocalSettings::for_tui(&config, tui);
+        startup_try!(tui.prepare_owned_screen(local_settings.tui.fullscreen_transcript));
+        let mut local_settings = local_settings.for_tui(tui);
         let startup_started_at = Instant::now();
         if let SessionSelection::Resume(target) | SessionSelection::Fork(target) =
             &session_selection
@@ -388,20 +403,6 @@ impl App {
                     }
                 },
             );
-        }
-        if matches!(&session_selection, SessionSelection::Fork(_)) {
-            // The app server resolves omitted overrides from the fork destination's config.
-            if harness_overrides.model.is_none()
-                && !super::new_session::has_launch_setting(&config, &cli_kv_overrides, "model")
-                && !super::new_session::has_launch_setting(
-                    &config,
-                    &cli_kv_overrides,
-                    "model_reasoning_effort",
-                )
-            {
-                config.model = None;
-                config.model_reasoning_effort = None;
-            }
         }
         let resumed_cwd = match &session_selection {
             SessionSelection::Resume(target) => target.cwd.as_deref(),
@@ -453,7 +454,17 @@ impl App {
             &cli_kv_overrides,
             &harness_overrides,
             &loader_overrides,
+            &config.config_layer_stack,
         );
+        if matches!(&session_selection, SessionSelection::Fork(_)) {
+            // Leave settings without a winning launch choice to the fork destination.
+            if launch_choices.model.is_none() {
+                config.model = None;
+            }
+            if launch_choices.effort.is_none() {
+                config.model_reasoning_effort = None;
+            }
+        }
         let bootstrap = match bootstrap {
             Some(bootstrap) => bootstrap,
             None => match startup_draft
@@ -480,6 +491,13 @@ impl App {
                 &mut config,
                 &defaults.config,
                 &cli_kv_overrides,
+            );
+        }
+        if fresh_start {
+            launch_choices.apply_model_defaults(app_server.managed_new_thread_defaults());
+            launch_choices.apply_tier_defaults(
+                app_server.managed_new_thread_defaults(),
+                startup_config.as_ref().map(|d| &d.config),
             );
         }
         launch_choices.apply_projectless_approval_policy(
@@ -640,6 +658,7 @@ impl App {
         let mut provider_error = None;
         let mut history_notice = None;
         let confirm_preset = initial_resume_config.is_some();
+        let resuming_thread = matches!(&session_selection, SessionSelection::Resume(_));
         let (mut chat_widget, initial_started_thread) = match session_selection {
             SessionSelection::StartFresh
             | SessionSelection::Exit
@@ -652,6 +671,7 @@ impl App {
                         launch_choices.clone(),
                         app_event_tx.clone(),
                         managed_worktree.clone(),
+                        backend_preference_context.clone(),
                     );
                 }
                 // Count a startup tooltip once the initial chat widget can render it.
@@ -733,6 +753,7 @@ impl App {
                 let model_settings = config_persistence::resume_model_settings_for_overrides(
                     &config,
                     &harness_overrides,
+                    Some(&launch_choices),
                 );
                 let permissions = if confirm_preset {
                     crate::resume_permissions::ResumePermissions::PRESET
@@ -758,7 +779,7 @@ impl App {
                             &local_settings,
                             resume_config.clone(),
                             target_session.thread_id,
-                            model_settings,
+                            model_settings.clone(),
                             permissions,
                         ),
                     )
@@ -821,7 +842,7 @@ impl App {
                             local_settings: &local_settings,
                         },
                         &target_session,
-                        action,
+                        action.clone(),
                         resumed,
                         async || {
                             startup_draft.flush_pending_events(tui).await?;
@@ -925,7 +946,7 @@ impl App {
                         local_settings: &local_settings,
                     },
                     &target_session,
-                    action,
+                    action.clone(),
                     forked,
                     async || {
                         startup_draft.flush_pending_events(tui).await?;
@@ -1055,6 +1076,7 @@ See the Codex keymap documentation for supported actions and examples."
             statusline_metrics,
             provider_writes,
             feature_write_lock: Arc::default(),
+            voice_settings_pending: false,
             config_notification_test_generation: 0,
             config_notification_test_pending: None,
             model_catalog,
@@ -1088,9 +1110,6 @@ See the Codex keymap documentation for supported actions and examples."
             turn_tips: Default::default(),
             transcript_view: Default::default(),
             conversation_frame: Default::default(),
-            last_rendered_history_tail: None,
-            last_thread_usage_status_cell: None,
-            pending_thread_usage_history_refresh: false,
             overlay: None,
             retained_analytics: None,
             deferred_history_lines: Vec::new(),
@@ -1268,6 +1287,9 @@ See the Codex keymap documentation for supported actions and examples."
                 }
             }
             app.remember_attached_host_project(&app_server);
+            if !read_only_thread && app.scrollback_side_chats_enabled() && resuming_thread {
+                app.refresh_saved_chats(&app_server, thread_id);
+            }
             if let Some(error) = provider_error {
                 app.chat_widget
                     .show_provider_error(error, /*rejected_message_id*/ None);
@@ -1347,8 +1369,7 @@ See the Codex keymap documentation for supported actions and examples."
         if let Err(err) = app.render_startup_frame(tui, &app_event_rx) {
             return shutdown_on_startup_error(app_server, &mut other_backends, err).await;
         }
-        let tui_events = tui.event_stream();
-        tokio::pin!(tui_events);
+        let mut tui_events = tui.input_stream();
         tracing::info!(
             duration_ms = %(startup_elapsed_before_app + startup_started_at.elapsed()).as_millis(),
             bootstrap_ms = %bootstrap_ms,
@@ -1368,6 +1389,8 @@ See the Codex keymap documentation for supported actions and examples."
                 app.app_event_tx.clone(),
                 app.chat_widget.security_setup_request_id,
             );
+        }
+        if app.chat_widget.should_prefetch_rate_limits() {
             let reset_hint_request_id = app.chat_widget.start_rate_limit_reset_startup_check();
             app.refresh_rate_limits(
                 &app_server,
@@ -1621,15 +1644,14 @@ See the Codex keymap documentation for supported actions and examples."
                     .chat_widget
                     .rate_limit_refresh_interval()
                     .and_then(|interval| app.rate_limit_refresh_state.poll_deadline(interval));
-                let cloud_owner = (backends.is_listening(displayed_owner)
-                    && backends.session_at(displayed_session).thread_params_mode()
-                        == crate::ThreadParamsMode::Cloud
-                    && app.cloud_inventory_visible(displayed_owner))
-                .then_some(displayed_owner);
+                let cloud_owner = app
+                    .visible_cloud_inventory_owner()
+                    .filter(|&owner| backends.is_listening(owner));
                 if cloud_inventory_owner != cloud_owner {
                     cloud_inventory_owner = cloud_owner;
                     cloud_inventory_poll.reset();
                 }
+                tui_events.coalesce_divider_drags = app.divider_drag.is_some();
                 let control = select! {
                     // Leave the previous frame visible and let other app work run between batches.
                     Some(transition) = std::future::ready(app.pending_input_drain), if app.pending_input_drain.is_some() => {
@@ -1735,6 +1757,7 @@ See the Codex keymap documentation for supported actions and examples."
                             | AppEvent::SidebarDocumentResolved { backend_id, .. }
                             | AppEvent::SidebarDocumentLoaded { backend_id, .. }
                             | AppEvent::SidebarFilesLoaded { backend_id, .. }
+                            | AppEvent::SideChatArchived { backend_id, .. }
                             | AppEvent::StartupThreadStarted { backend_id, .. } => {
                                 backends.slot(*backend_id).unwrap_or(displayed_session)
                             }
@@ -1884,6 +1907,7 @@ See the Codex keymap documentation for supported actions and examples."
                                         launch_choices.clone(),
                                         app.app_event_tx.clone(),
                                         managed_worktree.clone(),
+                                        app.backend_preference_context.clone(),
                                     );
                                 }
                             }
@@ -1945,8 +1969,9 @@ See the Codex keymap documentation for supported actions and examples."
                         AppRunControl::Continue
                     }
                     _ = cloud_inventory_poll.tick(), if cloud_owner.is_some() => {
-                        let session = backends.session_at(displayed_session);
-                        if let AppServerRequestHandle::Cloud(handle) = session.request_handle() {
+                        if let Some(session) = cloud_owner.and_then(|owner| backends.session(owner))
+                            && let AppServerRequestHandle::Cloud(handle) = session.request_handle()
+                        {
                             app.poll_cloud_inventory(session, handle.has_attachment());
                         }
                         AppRunControl::Continue
@@ -2031,7 +2056,7 @@ See the Codex keymap documentation for supported actions and examples."
         for cancellation in app.pending_thread_titles.values() {
             cancellation.cancel();
         }
-        app.chat_widget.mention_usage_mut().flush().await;
+        app.chat_widget.picker_usage_mut().flush().await;
         // Closing a remote or embedded connection can abandon an outstanding archive.
         let archive_warnings = app
             .finish_pending_archives(tokio::time::Instant::now() + Duration::from_secs(/*secs*/ 5))
@@ -2047,6 +2072,8 @@ See the Codex keymap documentation for supported actions and examples."
         {
             tracing::warn!(error = %err, "failed to finish background server restart during exit");
         }
+        // Background callbacks can retain event senders after the input loop exits.
+        app.app_event_tx.pasted_images.clear();
         // Keep the alternate screen active until the outer guard restores both keyboard stacks.
         let exit_reason = match exit_reason_result {
             Ok(exit_reason) => {

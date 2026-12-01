@@ -6,6 +6,7 @@ use tokio::sync::Mutex;
 use tokio::time::Duration;
 use tokio::time::Instant;
 use tokio::time::Sleep;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use super::SharedPluginMetricsSidecar;
 use super::UnifiedExecContext;
@@ -125,10 +126,10 @@ pub(crate) fn start_streaming_output(process: &UnifiedExecProcess, context: &Uni
     });
 }
 
-/// Spawn a background watcher that waits for the PTY to exit and then emits a
+/// Build an owned watcher that waits for the PTY to exit and then emits a
 /// single ExecCommandEnd event with the aggregated transcript.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_exit_watcher(
+pub(crate) fn exit_watcher(
     process: Arc<UnifiedExecProcess>,
     context: &UnifiedExecContext,
     command: Vec<String>,
@@ -138,8 +139,9 @@ pub(crate) fn spawn_exit_watcher(
     output_buffer: Arc<Mutex<OutputBuffers>>,
     started_at: Instant,
     network_denial_monitor: Option<tokio::task::JoinHandle<()>>,
+    publication: Option<TaskTrackerToken>,
     plugin_metrics_sidecar: Option<SharedPluginMetricsSidecar>,
-) {
+) -> impl Future<Output = ()> + Send + 'static + use<> {
     let session_ref = Arc::clone(&context.session);
     let turn_ref = Arc::clone(&context.step_context.turn);
     let model_info = Arc::clone(&context.step_context.settings.model_info);
@@ -149,7 +151,8 @@ pub(crate) fn spawn_exit_watcher(
     let output_drained = process.output_drained_notify();
     let interaction_lock = process.interaction_lock();
 
-    tokio::spawn(async move {
+    async move {
+        let _publication = publication;
         exit_token.cancelled().await;
         output_drained.notified().await;
         // Deferred network denial deliberately remains observable for a short
@@ -212,7 +215,7 @@ pub(crate) fn spawn_exit_watcher(
             )
             .await;
         }
-    });
+    }
 }
 
 impl<const MAX_BYTES: usize> Buffer<MAX_BYTES> {

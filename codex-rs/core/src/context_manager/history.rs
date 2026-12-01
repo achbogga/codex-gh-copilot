@@ -22,6 +22,7 @@ use crate::context::ModelSwitchInstructions;
 use crate::context::is_guardian_context_message;
 use crate::context::world_state::PersistentModeState;
 use crate::context::world_state::WorldState;
+use crate::context::world_state::WorldStateSection;
 use crate::context::world_state::WorldStateSnapshot;
 use crate::context::world_state::WorldStateUpdate;
 use crate::context_manager::normalize;
@@ -87,6 +88,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::OnceLock;
+use std::sync::Weak;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
@@ -100,9 +102,28 @@ fn next_guardian_review_context_revision() -> u64 {
     GUARDIAN_REVIEW_CONTEXT_REVISION.fetch_add(/*val*/ 1, Ordering::Relaxed)
 }
 
+/// Only the committed live history reports changes; speculative clones stay silent.
+#[derive(Default)]
+struct LiveGuardianEvidenceChanges(Weak<crate::context::GuardianReviewEvidence>);
+
+impl Clone for LiveGuardianEvidenceChanges {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl LiveGuardianEvidenceChanges {
+    fn notify(&self) {
+        if let Some(evidence) = self.0.upgrade() {
+            evidence.changes.notify();
+        }
+    }
+}
+
 /// Transcript of thread history
 #[derive(Clone)]
 pub(crate) struct ContextManager {
+    guardian_evidence_changes: LiveGuardianEvidenceChanges,
     context_ids: ThreadContextIds,
     sampling: super::sampling::SamplingProgress,
     /// Inclusive sequence cutoff for calls that may still be running in the fork source.
@@ -326,6 +347,7 @@ impl ContextManager {
 
     pub(crate) fn new(context_ids: ThreadContextIds, retention: Option<MessageRetention>) -> Self {
         Self {
+            guardian_evidence_changes: LiveGuardianEvidenceChanges::default(),
             context_ids,
             sampling: Default::default(),
             restored_through_sequence: 0,
@@ -349,6 +371,13 @@ impl ContextManager {
             reference_context_item: None,
             world_state_baseline: None,
         }
+    }
+
+    pub(crate) fn attach_guardian_evidence_changes(
+        &mut self,
+        evidence: Weak<crate::context::GuardianReviewEvidence>,
+    ) {
+        self.guardian_evidence_changes.0 = evidence;
     }
 
     pub(crate) fn guardian_revisions(&self) -> (u64, u64) {
@@ -425,6 +454,7 @@ impl ContextManager {
                 self.guardian_review_context_revision = next_guardian_review_context_revision();
             }
         }
+        self.guardian_evidence_changes.notify();
         true
     }
 
@@ -597,6 +627,23 @@ impl ContextManager {
         self.reference_context_item.as_ref()
     }
 
+    pub(crate) fn render_input_world_state(
+        &self,
+        section: impl WorldStateSection,
+    ) -> (
+        WorldStateSnapshot,
+        Vec<WorldStateUpdate>,
+        Option<WorldStateItem>,
+    ) {
+        let (snapshot, updates) = WorldState::render_section(
+            section,
+            self.world_state_baseline.as_ref(),
+            self.raw_items(),
+        );
+        let rollout_item = self.world_state_item(&snapshot);
+        (snapshot, updates, rollout_item)
+    }
+
     pub(crate) fn render_step_world_state(
         &self,
         world_state: &WorldState,
@@ -605,8 +652,11 @@ impl ContextManager {
         Vec<WorldStateUpdate>,
         Option<WorldStateItem>,
     ) {
-        let (snapshot, fragments) =
+        let (mut snapshot, fragments) =
             world_state.render_history_diff(self.world_state_baseline.as_ref(), self.raw_items());
+        if let Some(previous) = &self.world_state_baseline {
+            snapshot.retain_input_context(previous);
+        }
         let rollout_item = self.world_state_item(&snapshot);
         (snapshot, fragments, rollout_item)
     }
@@ -624,6 +674,10 @@ impl ContextManager {
 
     pub(crate) fn set_world_state_baseline(&mut self, snapshot: WorldStateSnapshot) {
         self.world_state_baseline = Some(snapshot);
+    }
+
+    pub(crate) fn world_state_baseline(&self) -> Option<&WorldStateSnapshot> {
+        self.world_state_baseline.as_ref()
     }
 
     pub(crate) fn world_state_checkpoint(&self) -> Option<WorldStateItem> {
@@ -795,6 +849,7 @@ impl ContextManager {
             self.last_model_output_item_count = Some(self.items.len() + 1);
         }
         Arc::make_mut(&mut self.items).push(processed);
+        self.guardian_evidence_changes.notify();
         source
     }
 
@@ -872,6 +927,7 @@ impl ContextManager {
         if rejected.len() != previous_len {
             self.history_version = self.history_version.saturating_add(1);
             self.guardian_review_context_revision = next_guardian_review_context_revision();
+            self.guardian_evidence_changes.notify();
         }
     }
 
@@ -982,6 +1038,7 @@ impl ContextManager {
         self.history_version = self.history_version.saturating_add(1);
         self.reset_version = self.history_version;
         self.world_state_baseline = None;
+        self.guardian_evidence_changes.notify();
     }
 
     /// Returns whether compaction changed Guardian's evidence policy, invalidating older reviews.
@@ -1026,6 +1083,7 @@ impl ContextManager {
             self.reset_version = self.history_version;
         }
         self.world_state_baseline = None;
+        self.guardian_evidence_changes.notify();
         promoted
     }
 

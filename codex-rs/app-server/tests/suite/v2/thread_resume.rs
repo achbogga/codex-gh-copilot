@@ -26,6 +26,7 @@ use codex_app_server_protocol::ClientInfo;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::CommandExecutionApprovalDecision;
 use codex_app_server_protocol::CommandExecutionRequestApprovalResponse;
+use codex_app_server_protocol::CyberAccessProgram;
 use codex_app_server_protocol::DeprecationNoticeNotification;
 use codex_app_server_protocol::FileChangeApprovalDecision;
 use codex_app_server_protocol::FileChangeRequestApprovalResponse;
@@ -53,6 +54,7 @@ use codex_app_server_protocol::ThreadGoalGetParams;
 use codex_app_server_protocol::ThreadGoalGetResponse;
 use codex_app_server_protocol::ThreadGoalSetResponse;
 use codex_app_server_protocol::ThreadGoalStatus;
+use codex_app_server_protocol::ThreadGoalUpdatedNotification;
 use codex_app_server_protocol::ThreadHistoryMode;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadListResponse;
@@ -60,6 +62,7 @@ use codex_app_server_protocol::ThreadLoadedListParams;
 use codex_app_server_protocol::ThreadLoadedListResponse;
 use codex_app_server_protocol::ThreadMetadataGitInfoUpdateParams;
 use codex_app_server_protocol::ThreadMetadataUpdateParams;
+use codex_app_server_protocol::ThreadMetadataUpdateResponse;
 use codex_app_server_protocol::ThreadReadParams;
 use codex_app_server_protocol::ThreadReadResponse;
 use codex_app_server_protocol::ThreadResumeInitialTurnsPageParams;
@@ -75,6 +78,7 @@ use codex_app_server_protocol::ThreadStatusChangedNotification;
 use codex_app_server_protocol::ThreadTurnsListParams;
 use codex_app_server_protocol::ThreadTurnsListResponse;
 use codex_app_server_protocol::ThreadUnsubscribeParams;
+use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnEnvironmentParams;
 use codex_app_server_protocol::TurnItemsView;
 use codex_app_server_protocol::TurnStartParams;
@@ -99,6 +103,7 @@ use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_WORKSPACE;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::openai_models::ModelAccessPrograms;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AgentMessageEvent;
 use codex_protocol::protocol::EventMsg;
@@ -110,6 +115,7 @@ use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource as RolloutSessionSource;
 use codex_protocol::protocol::SubAgentSource;
+use codex_protocol::protocol::ThreadRolledBackEvent;
 use codex_protocol::protocol::ThreadSettingsAppliedEvent;
 use codex_protocol::protocol::TokenCountEvent;
 use codex_protocol::protocol::TokenUsage;
@@ -117,6 +123,7 @@ use codex_protocol::protocol::TokenUsageInfo;
 use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::TurnAbortedEvent;
 use codex_protocol::protocol::TurnStartedEvent;
+use codex_protocol::turn_input::CyberAccessProgram as ProtocolCyberAccessProgram;
 use codex_protocol::user_input::ByteRange;
 use codex_protocol::user_input::TextElement;
 use codex_rollout::CompactedItem;
@@ -171,6 +178,158 @@ mod network_tests;
 const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 #[cfg(not(windows))]
 const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[test_case(true; "enrolled")]
+#[test_case(false; "opted out")]
+#[tokio::test]
+async fn external_goal_daybreak_respects_thread_enrollment(enrolled: bool) -> Result<()> {
+    let server = responses::start_sse_server().await;
+    let response = responses::mount_sse_once(
+        &server,
+        responses::sse(vec![
+            responses::ev_response_created("new-goal"),
+            responses::ev_completed_with_tokens("new-goal", /*total_tokens*/ 100),
+        ]),
+    )
+    .await;
+    let home = TempDir::new()?;
+    let catalog_path = home.path().join("models.json");
+    let mut catalog = codex_models_manager::bundled_models_response()?;
+    let model = catalog
+        .models
+        .iter_mut()
+        .find(|model| model.slug == "gpt-5.5")
+        .expect("bundled test model");
+    model.available_access_programs = Some(ModelAccessPrograms {
+        cyber: vec![ProtocolCyberAccessProgram::Standard],
+        daybreak_availability: Default::default(),
+    });
+    std::fs::write(&catalog_path, serde_json::to_vec(&catalog)?)?;
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            r#"
+model = "gpt-5.5"
+approval_policy = "never"
+openai_base_url = "{}/v1"
+cli_auth_credentials_store = "file"
+model_catalog_json = {}
+
+[features]
+goals = true
+daybreak_program_propagation = true
+enable_request_compression = false
+"#,
+            server.uri(),
+            serde_json::to_string(&catalog_path)?,
+        ),
+    )?;
+    write_chatgpt_auth(
+        home.path(),
+        ChatGptAuthFixture::new("chatgpt-test-token").plan_type("pro"),
+        AuthCredentialsStoreMode::File,
+    )?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .without_managed_config()
+        .build_initialized()
+        .await?;
+    let thread = app
+        .start_thread(ThreadStartParams {
+            daybreak_enabled: Some(true),
+            daybreak_program_propagation_enrolled: Some(enrolled),
+            ..Default::default()
+        })
+        .await?
+        .thread;
+    assert_eq!(thread.daybreak_program_propagation_enrolled, Some(enrolled));
+
+    for resume in [false, true] {
+        let goal_params = if resume {
+            let request = app
+                .send_thread_metadata_update_request(ThreadMetadataUpdateParams {
+                    thread_id: thread.id.clone(),
+                    daybreak_enabled: Some(false),
+                    project_id: None,
+                    git_info: None,
+                })
+                .await?;
+            let update: ThreadMetadataUpdateResponse =
+                timeout(DEFAULT_READ_TIMEOUT, app.read_response(request)).await??;
+            assert_eq!(update.thread.daybreak_enabled, Some(false));
+            json!({"threadId": thread.id, "status": "active"})
+        } else {
+            json!({"threadId": thread.id, "objective": "Original goal", "tokenBudget": 100})
+        };
+        let request = app
+            .send_raw_request("thread/goal/set", Some(goal_params))
+            .await?;
+        let goal: ThreadGoalSetResponse =
+            timeout(DEFAULT_READ_TIMEOUT, app.read_response(request)).await??;
+        assert_eq!(goal.goal.objective, "Original goal");
+        let completed: TurnCompletedNotification = timeout(
+            DEFAULT_READ_TIMEOUT,
+            app.read_notification("turn/completed"),
+        )
+        .await??;
+        if !enrolled {
+            assert_eq!(completed.turn.status, TurnStatus::Completed);
+            assert_eq!(
+                response.single_request().body_json().get("access_programs"),
+                None
+            );
+            app.shutdown_gracefully().await?;
+            return Ok(());
+        }
+        assert_eq!(completed.turn.status, TurnStatus::Failed);
+        assert_eq!(
+            completed
+                .turn
+                .error
+                .expect("unsupported Daybreak model")
+                .message,
+            "Model gpt-5.5 does not advertise Daybreak support. Turn Daybreak off and start a new Goal to apply the change, or choose a compatible model."
+        );
+        timeout(DEFAULT_READ_TIMEOUT, async {
+            loop {
+                let update: ThreadGoalUpdatedNotification =
+                    app.read_notification("thread/goal/updated").await?;
+                if update.goal.status == ThreadGoalStatus::Blocked {
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+        })
+        .await??;
+        assert!(response.requests().is_empty());
+    }
+
+    let request = app
+        .send_raw_request("thread/goal/clear", Some(json!({"threadId": thread.id})))
+        .await?;
+    let clear: ThreadGoalClearResponse =
+        timeout(DEFAULT_READ_TIMEOUT, app.read_response(request)).await??;
+    assert!(clear.cleared);
+    let request = app
+        .send_raw_request(
+            "thread/goal/set",
+            Some(json!({"threadId": thread.id, "objective": "New goal", "tokenBudget": 100})),
+        )
+        .await?;
+    let _: ThreadGoalSetResponse =
+        timeout(DEFAULT_READ_TIMEOUT, app.read_response(request)).await??;
+    let completed: TurnCompletedNotification = timeout(
+        DEFAULT_READ_TIMEOUT,
+        app.read_notification("turn/completed"),
+    )
+    .await??;
+    assert_eq!(completed.turn.status, TurnStatus::Completed);
+    assert_eq!(
+        response.single_request().body_json()["access_programs"],
+        json!({"cyber": "standard"})
+    );
+    app.shutdown_gracefully().await?;
+    Ok(())
+}
 
 #[tokio::test]
 async fn independent_cold_resumes_overlap() -> Result<()> {
@@ -2170,6 +2329,13 @@ async fn cold_resume_permission_overrides_win_over_persisted_profile() -> Result
     AppSandboxPolicy::ReadOnly { network_access: false };
     "saved read-only wins before incompatible default validation"
 )]
+#[cfg_attr(unix, test_case(
+    SandboxMode::ReadOnly,
+    "scoped",
+    "",
+    AppSandboxPolicy::ReadOnly { network_access: false };
+    "repeated resume under scoped writable default"
+))]
 #[tokio::test]
 async fn cold_resume_without_active_permission_profile_restores_base_permissions(
     saved_sandbox: SandboxMode,
@@ -2180,8 +2346,8 @@ async fn cold_resume_without_active_permission_profile_restores_base_permissions
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     mock_responses_config(&server.uri()).write(codex_home.path())?;
-    // Only deny-read names a path on the app-server host.
-    let local = requirements.contains("deny_read");
+    // Deny-read and scoped permissions use paths on the app-server host.
+    let local = requirements.contains("deny_read") || configured_default == "scoped";
     let thread_id = {
         let mut builder = TestAppServer::builder()
             .with_codex_home(codex_home.path())
@@ -2218,29 +2384,40 @@ async fn cold_resume_without_active_permission_profile_restores_base_permissions
         thread.id
     };
 
-    MockResponsesConfig::new(&server.uri())
+    let mut config = MockResponsesConfig::new(&server.uri())
         .with_approval_policy("on-request")
-        .with_root_config(&format!("default_permissions = \"{configured_default}\""))
-        .write(codex_home.path())?;
-    std::fs::write(codex_home.path().join("requirements.toml"), requirements)?;
-    let mut builder = TestAppServer::builder().with_codex_home(codex_home.path());
-    if local {
-        builder = builder.without_auto_env();
+        .with_root_config(&format!("default_permissions = \"{configured_default}\""));
+    if configured_default == "scoped" {
+        config = config.with_extra_config(
+            r#"[permissions.scoped.filesystem]
+":minimal" = "read"
+":workspace_roots" = "write"
+"#,
+        );
     }
-    let mut mcp = builder.build_initialized().await?;
-    let resume_id = mcp
-        .send_thread_resume_request(ThreadResumeParams {
-            thread_id,
-            ..Default::default()
-        })
-        .await?;
-    let response: ThreadResumeResponse =
-        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(resume_id)).await??;
-    assert_eq!(
-        (response.sandbox, response.approval_policy),
-        (expected, AskForApproval::Never),
-        "requirements: {requirements}"
-    );
+    config.write(codex_home.path())?;
+    std::fs::write(codex_home.path().join("requirements.toml"), requirements)?;
+    for _ in 0..2 {
+        let mut builder = TestAppServer::builder().with_codex_home(codex_home.path());
+        if local {
+            builder = builder.without_auto_env();
+        }
+        let mut mcp = builder.build_initialized().await?;
+        let resume_id = mcp
+            .send_thread_resume_request(ThreadResumeParams {
+                thread_id: thread_id.clone(),
+                ..Default::default()
+            })
+            .await?;
+        let response: ThreadResumeResponse =
+            timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(resume_id)).await??;
+        assert_eq!(
+            (&response.sandbox, response.approval_policy),
+            (&expected, AskForApproval::Never),
+            "requirements: {requirements}"
+        );
+        timeout(DEFAULT_READ_TIMEOUT, mcp.shutdown_gracefully()).await??;
+    }
     Ok(())
 }
 
@@ -3945,6 +4122,15 @@ async fn thread_goal_set_edits_objective_without_resetting_usage() -> Result<()>
 
 #[tokio::test]
 async fn thread_goal_keeps_original_root_until_external_objective_edit() -> Result<()> {
+    check_thread_goal_continuation_program(/*enrolled*/ true).await
+}
+
+#[tokio::test]
+async fn thread_goal_continuation_respects_daybreak_opt_out() -> Result<()> {
+    check_thread_goal_continuation_program(/*enrolled*/ false).await
+}
+
+async fn check_thread_goal_continuation_program(enrolled: bool) -> Result<()> {
     let (release_original_turn, original_turn_gate) = oneshot::channel();
     let (release_edited_turn, edited_turn_gate) = oneshot::channel();
     let (server, _response_completions) = start_streaming_sse_server(vec![
@@ -3982,19 +4168,52 @@ async fn thread_goal_keeps_original_root_until_external_objective_edit() -> Resu
                 /*total_tokens*/ 100,
             ),
         ])),
+        ungated_goal_response(responses::sse(vec![
+            responses::ev_response_created("replacement-goal-continuation"),
+            responses::ev_completed_with_tokens(
+                "replacement-goal-continuation",
+                /*total_tokens*/ 100,
+            ),
+        ])),
     ])
     .await;
     let codex_home = TempDir::new()?;
-    mock_responses_config(server.uri())
-        .enable_feature(Feature::Goals)
-        .enable_feature(Feature::UntrustedAsToolOutput)
-        .write(codex_home.path())?;
+    std::fs::write(
+        codex_home.path().join("config.toml"),
+        format!(
+            r#"
+model = "gpt-5.4"
+approval_policy = "never"
+openai_base_url = "{}/v1"
+cli_auth_credentials_store = "file"
+
+[features]
+goals = true
+untrusted_as_tool_output = true
+daybreak_program_propagation = true
+enable_request_compression = false
+"#,
+            server.uri()
+        ),
+    )?;
+    write_chatgpt_auth(
+        codex_home.path(),
+        ChatGptAuthFixture::new("chatgpt-test-token").plan_type("pro"),
+        AuthCredentialsStoreMode::File,
+    )?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .without_managed_config()
         .build_initialized()
         .await?;
-    let thread = mcp.start_thread(ThreadStartParams::default()).await?.thread;
+    let thread = mcp
+        .start_thread(ThreadStartParams {
+            daybreak_program_propagation_enrolled: Some(enrolled),
+            ..Default::default()
+        })
+        .await?
+        .thread;
+    assert_eq!(thread.daybreak_program_propagation_enrolled, Some(enrolled));
 
     let start_id = mcp
         .send_turn_start_request(TurnStartParams {
@@ -4003,6 +4222,7 @@ async fn thread_goal_keeps_original_root_until_external_objective_edit() -> Resu
                 text: "create the original goal".to_string(),
                 text_elements: Vec::new(),
             }],
+            cyber_access_program: Some(CyberAccessProgram::DaybreakBlue),
             ..Default::default()
         })
         .await?;
@@ -4101,8 +4321,58 @@ async fn thread_goal_keeps_original_root_until_external_objective_edit() -> Resu
         .await??;
     }
 
+    let clear_id = mcp
+        .send_raw_request("thread/goal/clear", Some(json!({"threadId": thread.id})))
+        .await?;
+    let clear: ThreadGoalClearResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(clear_id)).await??;
+    assert!(clear.cleared);
+
+    let replacement_id = mcp
+        .send_raw_request(
+            "thread/goal/set",
+            Some(json!({
+                "threadId": thread.id,
+                "objective": "a different goal",
+                "tokenBudget": 100,
+            })),
+        )
+        .await?;
+    let replacement: ThreadGoalSetResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(replacement_id)).await??;
+    assert_eq!(replacement.goal.objective, "a different goal");
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_notification_message("turn/completed"),
+    )
+    .await??;
+
     let requests = server.requests().await;
-    assert_eq!(requests.len(), 8);
+    assert_eq!(requests.len(), 9);
+    // Explicit requests retain their program regardless of enrollment; automatic goal turns
+    // propagate it only for enrolled threads, including after an objective edit.
+    let programs = requests
+        .iter()
+        .map(|request| {
+            let body: serde_json::Value = serde_json::from_slice(request)?;
+            Ok(body["access_programs"]["cyber"].as_str().map(str::to_owned))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let continuation_program = enrolled.then_some("daybreak_blue");
+    assert_eq!(
+        programs.iter().map(Option::as_deref).collect::<Vec<_>>(),
+        [
+            Some("daybreak_blue"),
+            Some("daybreak_blue"),
+            Some("daybreak_blue"),
+            None,
+            continuation_program,
+            continuation_program,
+            continuation_program,
+            continuation_program,
+            None,
+        ]
+    );
     let reopened_original_request = serde_json::from_slice::<serde_json::Value>(&requests[2])?;
     assert_eq!(
         reopened_original_request["client_metadata"]["turn_id"].as_str(),
@@ -4132,7 +4402,9 @@ async fn thread_goal_keeps_original_root_until_external_objective_edit() -> Resu
             .contains(objective)
     );
     let mut wire_item = objective.as_object().expect("goal context item").clone();
-    wire_item.remove("id"); // Generated for each run.
+    // The snapshot covers the tool output. These fields carry per-run identifiers and timing.
+    wire_item.remove("id");
+    wire_item.remove("internal_chat_message_metadata_passthrough");
     wire_item.sort_keys();
     insta::assert_snapshot!(
         "model_written_goal_as_untrusted_tool_output",
@@ -4440,8 +4712,27 @@ async fn thread_resume_emits_restored_token_usage_before_next_turn() -> Result<(
     Ok(())
 }
 
+async fn append_compaction_with_context(path: &Path, cwd: &Path, turn_id: &str) -> Result<()> {
+    let checkpoint = serde_json::from_value(json!({
+        "message": "summary", "replacement_history": [], "window_number": 1,
+    }))?;
+    append_rollout_item_to_path(path, &RolloutItem::Compacted(checkpoint)).await?;
+    let context = serde_json::from_value(json!({
+        "turn_id": turn_id,
+        "cwd": cwd,
+        "approval_policy": "never",
+        "sandbox_policy": {"type": "read-only"},
+        "model": "gpt-5.4",
+        "summary": "auto",
+    }))?;
+    append_rollout_item_to_path(path, &RolloutItem::TurnContext(context)).await?;
+    Ok(())
+}
+
+#[test_case(false; "explicit turn start")]
+#[test_case(true; "compaction inside the last turn")]
 #[tokio::test]
-async fn cold_paginated_resume_restores_usage_without_loading_turns() -> Result<()> {
+async fn cold_paginated_resume_restores_usage_without_loading_turns(compacted: bool) -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     mock_responses_config(&server.uri()).write(codex_home.path())?;
@@ -4468,6 +4759,9 @@ async fn cold_paginated_resume_restores_usage_without_loading_turns() -> Result<
         })),
     )
     .await?;
+    if compacted {
+        append_compaction_with_context(&path, codex_home.path(), canonical_turn_id).await?;
+    }
     append_rollout_item_to_path(
         &path,
         &RolloutItem::EventMsg(EventMsg::TokenCount(TokenCountEvent {
@@ -4518,6 +4812,8 @@ async fn cold_paginated_resume_restores_usage_without_loading_turns() -> Result<
     assert_eq!(notification.thread_id, thread.id);
     assert_eq!(notification.turn_id, canonical_turn_id);
     assert_eq!(notification.token_usage.total.total_tokens, 150);
+    assert_eq!(notification.token_usage.last.total_tokens, 90);
+    assert_eq!(notification.token_usage.model_context_window, Some(200_000));
 
     let turns_id = app_server
         .send_thread_turns_list_request(ThreadTurnsListParams {
@@ -4567,8 +4863,12 @@ async fn cold_paginated_resume_restores_usage_without_loading_turns() -> Result<
     Ok(())
 }
 
+#[test_case(false; "implicit turn")]
+#[test_case(true; "rolled back compacted turn")]
 #[tokio::test]
-async fn cold_paginated_resume_omits_usage_when_its_turn_is_ambiguous() -> Result<()> {
+async fn cold_paginated_resume_omits_usage_when_its_turn_is_ambiguous(
+    rolled_back: bool,
+) -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     mock_responses_config(&server.uri()).write(codex_home.path())?;
@@ -4582,6 +4882,16 @@ async fn cold_paginated_resume_omits_usage_when_its_turn_is_ambiguous() -> Resul
         /*git_info*/ None,
     )?;
     let path = rollout_path(codex_home.path(), filename_ts, &conversation_id);
+    if rolled_back {
+        append_compaction_with_context(&path, codex_home.path(), "rolled-back-turn").await?;
+        append_rollout_item_to_path(
+            &path,
+            &RolloutItem::EventMsg(EventMsg::ThreadRolledBack(ThreadRolledBackEvent {
+                num_turns: 1,
+            })),
+        )
+        .await?;
+    }
     append_rollout_item_to_path(
         &path,
         &RolloutItem::EventMsg(EventMsg::TokenCount(TokenCountEvent {
@@ -4649,7 +4959,7 @@ async fn cold_paginated_resume_omits_usage_when_its_turn_is_ambiguous() -> Resul
         )
         .await
         .is_err(),
-        "usage owned by an implicit turn must not be attributed to {interrupted_turn_id}"
+        "usage with no known owner must not be replayed"
     );
 
     Ok(())
@@ -6630,6 +6940,8 @@ async fn thread_resume_surfaces_cloud_config_bundle_load_errors() -> Result<()> 
     let refresh_token_url = format!("{}/oauth/token", server.uri());
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
+        // Startup falls back to defaults after the 401 and ignores config.toml.
+        .with_args(&["-c", &format!("chatgpt_base_url={chatgpt_base_url:?}")])
         .with_env_overrides(&[
             ("OPENAI_API_KEY", None),
             (

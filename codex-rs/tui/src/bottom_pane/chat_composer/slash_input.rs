@@ -172,7 +172,12 @@ impl<'a> SlashInput<'a> {
         has_slash_command_prefix(name, self.command_flags, self.service_tier_commands)
     }
 
-    pub(super) fn command_popup(&self, filter_text: &str, disconnected: bool) -> CommandPopup {
+    pub(super) fn command_popup(
+        &self,
+        filter_text: &str,
+        disconnected: bool,
+        usage: &crate::bottom_pane::picker_usage::SelectionHistory,
+    ) -> CommandPopup {
         let mut command_popup = CommandPopup::new(
             CommandPopupFlags {
                 disconnected,
@@ -189,7 +194,8 @@ impl<'a> SlashInput<'a> {
                 side_conversation_active: self.command_flags.side_conversation_active,
             },
             self.service_tier_commands.to_vec(),
-        );
+        )
+        .with_frequencies(usage.frequencies());
         command_popup.on_composer_text_change(filter_text.to_string());
         command_popup
     }
@@ -635,7 +641,7 @@ mod tests {
     fn unavailable_side_conversation_command_still_opens_popup() {
         let mut composer = test_composer();
         composer.set_side_conversation_active(/*active*/ true);
-        composer.draft.textarea.set_text_clearing_elements("/arch");
+        composer.draft.textarea.set_text_clearing_elements("/comp");
         composer.draft.textarea.set_cursor(/*pos*/ 5);
         composer.sync_popups();
 
@@ -651,7 +657,7 @@ mod tests {
         composer.sync_popups();
 
         assert_eq!(press(&mut composer, KeyCode::Tab), InputResult::None);
-        assert_eq!(composer.draft.textarea.text(), "/agents ");
+        assert_eq!(composer.draft.textarea.text(), "/archive ");
     }
 
     #[test]
@@ -659,12 +665,12 @@ mod tests {
         let mut composer = test_composer();
         composer.set_side_conversation_active(/*active*/ true);
         composer.set_task_running(/*running*/ true);
-        composer.draft.textarea.set_text_clearing_elements("/arch");
+        composer.draft.textarea.set_text_clearing_elements("/comp");
         composer.draft.textarea.set_cursor(/*pos*/ 5);
         composer.sync_popups();
 
         assert_eq!(press(&mut composer, KeyCode::Tab), InputResult::None);
-        assert_eq!(composer.draft.textarea.text(), "/arch");
+        assert_eq!(composer.draft.textarea.text(), "/comp");
     }
 
     #[test]

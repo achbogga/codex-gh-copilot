@@ -919,6 +919,9 @@
             "code_mode": {
               "$ref": "#/definitions/FeatureToml_for_CodeModeConfigToml"
             },
+            "code_mode_all_tools_schema": {
+              "type": "boolean"
+            },
             "code_mode_buffered_exec": {
               "type": "boolean"
             },
@@ -968,6 +971,9 @@
               "type": "boolean"
             },
             "command_sessions_world_state": {
+              "type": "boolean"
+            },
+            "compact_filesystem_context": {
               "type": "boolean"
             },
             "compaction_image_budget": {
@@ -1421,6 +1427,9 @@
               "type": "boolean"
             },
             "standalone_web_search": {
+              "type": "boolean"
+            },
+            "statsig_gates": {
               "type": "boolean"
             },
             "steer": {
@@ -2544,18 +2553,84 @@
           "type": "integer"
         },
         "message_board_in_memory": {
-          "description": "Keep each fresh root's Guardian board in memory until the runtime closes. Defaults to false.",
+          "description": "Defaults to true for shadow boards and false for live boards. False disables shadow reviews.",
           "type": "boolean"
         },
         "reviewer": {
           "$ref": "#/definitions/GuardianV3ReviewerConfigToml"
+        },
+        "shadow_board_limit_mib": {
+          "description": "Maximum evidence per root shadow board in MiB. Defaults to 32. Ignored in project config.",
+          "format": "uint32",
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "shadow_enabled": {
+          "description": "Run shadow reviews alongside Guardian V2 without changing approval decisions. Ignored in project config.",
+          "type": "boolean"
         }
       },
       "type": "object"
     },
+    "GuardianV3HousekeeperBatchLimit": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Estimated tokens in the serialized channel catalog and new evidence.",
+          "properties": {
+            "limit": {
+              "format": "uint32",
+              "minimum": 1.0,
+              "type": "integer"
+            },
+            "mode": {
+              "enum": [
+                "tokens"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "limit",
+            "mode"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Number of new evidence records, counting each tool call and result separately.",
+          "properties": {
+            "limit": {
+              "format": "uint32",
+              "minimum": 1.0,
+              "type": "integer"
+            },
+            "mode": {
+              "enum": [
+                "messages"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "limit",
+            "mode"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "GuardianV3HousekeeperConfigToml": {
       "additionalProperties": false,
       "properties": {
+        "batch_limit": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/GuardianV3HousekeeperBatchLimit"
+            }
+          ],
+          "description": "Size limit for one routing batch. Defaults to 100,000 estimated tokens."
+        },
         "batch_timeout_ms": {
           "description": "Time budget for routing one batch, in milliseconds. Defaults to 90,000.",
           "format": "uint32",
@@ -2681,6 +2756,13 @@
         },
         {
           "properties": {
+            "additionalContextLimit": {
+              "description": "Approximate token threshold for spilling plaintext `additionalContext` to disk. Defaults to 2,500. For MCP hooks, `0` and values above 10,000 trigger a warning and use 10,000. Command hooks can disable spilling with `0` or set a higher threshold. The MCP ceiling mirrors the current default tool-output budget and may change in the future. Encrypted hook output has a separate byte limit.",
+              "format": "uint",
+              "maximum": 10000.0,
+              "minimum": 1.0,
+              "type": "integer"
+            },
             "input": {
               "additionalProperties": true,
               "default": {},
@@ -4611,7 +4693,15 @@
           "type": "object"
         },
         "http_headers_helper": {
+          "description": "Local shell command that prints a JSON object of HTTP headers. If the same entry sets http_headers_helper_env_vars (even to []), use an unquoted absolute executable path instead (ending in .exe on Windows).",
           "type": "string"
+        },
+        "http_headers_helper_env_vars": {
+          "description": "Extra host environment variables to pass to the helper. A nonempty list requires the URL and absolute helper path in the same user or administrator entry. Set an empty list to clear an inherited grant. Revocation applies to new sessions and to open threads after a successful MCP configuration reload.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "name": {
           "default": null,
@@ -4736,9 +4826,6 @@
         },
         "version": {
           "$ref": "#/definitions/RealtimeConversationVersion"
-        },
-        "voice": {
-          "$ref": "#/definitions/RealtimeVoice"
         }
       },
       "type": "object"
@@ -4747,46 +4834,6 @@
       "enum": [
         "webrtc",
         "websocket"
-      ],
-      "type": "string"
-    },
-    "RealtimeVoice": {
-      "enum": [
-        "alloy",
-        "arbor",
-        "ash",
-        "aube",
-        "ballad",
-        "breeze",
-        "bubbie",
-        "cedar",
-        "coral",
-        "cove",
-        "echo",
-        "ember",
-        "haetsal",
-        "hanul",
-        "himari",
-        "juniper",
-        "leher",
-        "maple",
-        "marin",
-        "miko",
-        "neer",
-        "porto",
-        "rindo",
-        "rio",
-        "rivage",
-        "sage",
-        "selva",
-        "shimmer",
-        "sol",
-        "sonna",
-        "spruce",
-        "tinta",
-        "vale",
-        "verse",
-        "viola"
       ],
       "type": "string"
     },
@@ -5070,8 +5117,12 @@
     },
     "SendMessageToUserAsyncConfigToml": {
       "additionalProperties": false,
-      "description": "Controls which agents can send async user messages.",
+      "description": "Controls which agents can send async user messages and how they call the tool.",
       "properties": {
+        "direct_only": {
+          "description": "Keep async user messages top-level only (default). Set to false to follow the session's tool mode.",
+          "type": "boolean"
+        },
         "root_agent": {
           "description": "Sets the root agent's feature flag, just like the plain boolean shorthand. The model catalog can still enable the tool for the root when this is false.",
           "type": "boolean"
@@ -5548,8 +5599,8 @@
           "type": "boolean"
         },
         "collapse_turn_details": {
-          "default": false,
-          "description": "Summarize tool calls and collapse completed turns in the full-screen transcript. Defaults to `false`.",
+          "default": true,
+          "description": "Summarize tool calls and collapse completed turns in the full-screen transcript. Defaults to `true`.",
           "type": "boolean"
         },
         "copy_on_select": {
@@ -5565,6 +5616,17 @@
           "default": false,
           "description": "Deselect read-only transcript or footer text after Copy on select confirms delivery. Editable composer selections remain visible. Defaults to `false` and has no effect when Copy on select is off.",
           "type": "boolean"
+        },
+        "default_cloud_environments": {
+          "additionalProperties": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "default": {},
+          "description": "Preferred saved Cloud environment IDs, indexed by project and local user identity. Read from the user configuration only.",
+          "type": "object"
         },
         "default_hosts": {
           "additionalProperties": {
@@ -8335,6 +8397,9 @@
         "code_mode": {
           "$ref": "#/definitions/FeatureToml_for_CodeModeConfigToml"
         },
+        "code_mode_all_tools_schema": {
+          "type": "boolean"
+        },
         "code_mode_buffered_exec": {
           "type": "boolean"
         },
@@ -8384,6 +8449,9 @@
           "type": "boolean"
         },
         "command_sessions_world_state": {
+          "type": "boolean"
+        },
+        "compact_filesystem_context": {
           "type": "boolean"
         },
         "compaction_image_budget": {
@@ -8837,6 +8905,9 @@
           "type": "boolean"
         },
         "standalone_web_search": {
+          "type": "boolean"
+        },
+        "statsig_gates": {
           "type": "boolean"
         },
         "steer": {

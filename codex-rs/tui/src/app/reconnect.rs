@@ -285,6 +285,9 @@ impl App {
             }
             self.retire_background_voice();
             self.saved_openings.abandon();
+            for pane in self.sidebars.values_mut() {
+                pane.invalidate_discovery(self.app_server_backend_id);
+            }
             if let Some(pane) = self.sidebars.get_mut(&self.sidebar_parent()) {
                 pane.opening = None;
             }
@@ -454,7 +457,7 @@ impl App {
         // Old request handles stay attached to the dead connection. Rotating the event channel
         // prevents their late completions from submitting follow-up operations on the new one.
         let (tx, rx) = mpsc::unbounded_channel();
-        self.app_event_tx = AppEventSender::new(tx);
+        self.app_event_tx = self.app_event_tx.new_scope(tx);
         self.app_server_backend_id = Some(session.backend_id());
         *app_event_rx = rx;
         self.pending_thread_switch_resets = 0;
@@ -462,6 +465,9 @@ impl App {
         for (parent, pane) in &mut self.sidebars {
             pane.focus_document_request = None;
             pane.agents.pending_link = None;
+            if let Some(tab) = pane.diff_tab() {
+                pane.remove_document(tab);
+            }
             for (tab, doc) in &mut pane.documents {
                 if let Some(parent) = parent
                     && doc.backend == session.backend_id()
@@ -547,7 +553,9 @@ impl App {
             cancellation.cancel();
         }
         self.agents_overview.dispatched_requests.clear();
-        if let Some((_, owner)) = self.agents_overview.active_refresh {
+        let interrupted_overview_owner =
+            self.agents_overview.active_refresh.map(|(_, owner)| owner);
+        if let Some(owner) = interrupted_overview_owner {
             self.cancel_agents_overview_refresh(owner);
         }
         for input in self.agents_overview.input_states.values_mut() {
@@ -624,7 +632,8 @@ impl App {
             if started.blocks_direct_input {
                 self.agent_navigation.mark_parent_owned(id);
             }
-            let channel = ThreadEventChannel::new(THREAD_EVENT_CHANNEL_CAPACITY);
+            let mut channel = ThreadEventChannel::new(THREAD_EVENT_CHANNEL_CAPACITY);
+            channel.backend_id = Some(app_server.backend_id());
             {
                 let mut store = channel.store.lock().await;
                 store.set_session(started.session, started.turns);
@@ -712,6 +721,12 @@ impl App {
             || self.reconnect.presentation == ReconnectPresentation::Overview
         {
             self.refresh_agents_overview_threads(app_server);
+        }
+        if let Some(owner) = interrupted_overview_owner
+            && owner != app_server.backend_id()
+            && let Some(handle) = self.backend_registry.request_handle(owner)
+        {
+            self.start_agents_overview_refresh_for_backend(owner, handle);
         }
         self.chat_widget.forget_inherited_quota_provider();
         self.chat_widget.statusline_disconnected = false;

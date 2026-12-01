@@ -102,6 +102,7 @@ impl ChatWidget {
         self.thread_id = Some(session.thread_id);
         self.read_only_history = session.read_only_history;
         self.thread_settings_confirmed = session.thread_settings_confirmed;
+        self.confirmed_permissions = session.confirmed_permissions.clone();
         self.sync_context_window_visibility();
         self.daybreak_enabled = self.config.features.enabled(Feature::CliDaybreak)
             && session.daybreak_enabled
@@ -134,6 +135,7 @@ impl ChatWidget {
             self.automatic_model_switch_state =
                 backend_banners::AutomaticModelSwitchState::default();
             self.review.recent_auto_review_denials = RecentAutoReviewDenials::default();
+            self.dismiss_status_view();
             self.clear_thread_usage_state();
         }
         let has_turn_history =
@@ -380,6 +382,7 @@ impl ChatWidget {
         self.turn_lifecycle.reset_thread();
         self.review = Default::default();
         self.transcript.take_active_cell();
+        self.transcript.pending_command_rows.clear();
         self.transcript.reset_copy_history();
         self.transcript.reset_turn_flags();
         for turn in retained_turns {

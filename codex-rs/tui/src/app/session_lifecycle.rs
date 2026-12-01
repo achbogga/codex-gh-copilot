@@ -13,6 +13,7 @@ use super::thread_attachment::PreparedAttachment;
 use super::thread_attachment::Selection;
 use super::thread_attachment::SelectionMode;
 use super::*;
+use crate::app_server_session::CloudThreadStart;
 use crate::app_server_session::SessionAccount;
 use crate::app_server_session::SideChatStorage;
 use crate::app_server_session::is_server_shutting_down_error;
@@ -57,6 +58,10 @@ pub(super) struct PreparedFreshSession {
     pub(super) started: AppServerStartedThread,
     pub(super) config: Config,
     pub(super) local_settings: crate::local_settings::LocalSettings,
+    pub(super) saved_cloud_environment: Option<(
+        crate::backend_id::BackendId,
+        codex_app_server_client::SavedEnvironment,
+    )>,
 }
 
 /// Reports whether a loaded-thread backfill completed and which descendants already had their
@@ -505,6 +510,7 @@ impl App {
                 if let Some(channel) = self.thread_event_channels.get(&thread_id)
                     && let Some(cached) = channel.store.lock().await.session.as_ref()
                 {
+                    session.confirmed_permissions = cached.confirmed_permissions.clone();
                     session.approval_policy = cached.approval_policy;
                     session.permission_profile = cached.permission_profile.clone();
                     session.active_permission_profile = cached.active_permission_profile.clone();
@@ -574,6 +580,9 @@ impl App {
         {
             super::thread_settings::apply_thread_settings_to_session(&mut session, settings, &cwd);
         }
+        if let Some(name) = incoming.and_then(|updates| updates.name.as_ref()) {
+            session.thread_name.clone_from(name);
+        }
         let live_turn = incoming.filter(|updates| updates.turn_changed).map(|_| {
             (
                 store.active_turn_id.clone(),
@@ -583,6 +592,7 @@ impl App {
             )
         });
         store.set_session(session, turns);
+        store.rebase_buffer_after_session_refresh();
         if let Some((active, latest, evicted, reasoning)) = live_turn {
             store.active_turn_id = active;
             store.latest_turn_id = latest;
@@ -596,7 +606,6 @@ impl App {
         }
         store.replay_may_have_output |= replay_may_have_output;
         store.merge_recap_progress(recap_progress);
-        store.rebase_buffer_after_session_refresh();
         live_attached
     }
 
@@ -652,8 +661,11 @@ impl App {
                 self.chat_widget.windows_sandbox_elevated_setup_complete;
         }
         // Different providers can report identical account details.
-        let provider_changed = thread_provider
-            .is_some_and(|provider| provider != self.chat_widget.quota_provider_id());
+        let provider_changed = thread_provider.is_some_and(|provider| {
+            provider != self.chat_widget.quota_provider_id()
+                || chat_widget.config_ref().model_providers.get(provider)
+                    != self.chat_widget.config_ref().model_providers.get(provider)
+        });
         let lost_chatgpt_account =
             self.chat_widget.has_chatgpt_account() && !chat_widget.has_chatgpt_account();
         if provider_changed || lost_chatgpt_account {
@@ -672,8 +684,8 @@ impl App {
             chat_widget.inherit_security_setup(&mut self.chat_widget);
         }
         chat_widget
-            .mention_usage_mut()
-            .inherit(self.chat_widget.mention_usage_mut());
+            .picker_usage_mut()
+            .inherit(self.chat_widget.picker_usage_mut());
         for (thread_id, entry) in self.agent_navigation.ordered_threads() {
             chat_widget.set_collab_agent_metadata(
                 thread_id,
@@ -743,7 +755,8 @@ impl App {
         let known_side = self.side_threads.contains_key(&thread_id)
             && self.thread_event_channels.contains_key(&thread_id);
         // The live parent already receives lifecycle notifications while its child has focus.
-        let live_parent = self.side_retention_enabled(tui)
+        let live_parent = (self.side_retention_enabled(tui)
+            || self.scrollback_side_chats_enabled())
             && !self.reconnect.offline
             && self.primary_thread_id == Some(thread_id)
             && self.active_side_parent_thread_id() == Some(thread_id)
@@ -939,6 +952,13 @@ impl App {
         }
         self.render_thread_snapshot(tui, app_server, thread_id, snapshot, !is_replay_only)
             .await?;
+        if let Some(old) = previous_thread_id
+            && old != thread_id
+            && self.abandoned_side_threads.contains(&old)
+            && self.side_threads.contains_key(&old)
+        {
+            self.discard_thread_local_state(old).await;
+        }
         if !is_replay_only
             && let Some(message) = self
                 .side_threads
@@ -948,15 +968,17 @@ impl App {
             self.chat_widget
                 .submit_user_message_as_plain_user_turn(message);
         }
-        if self.side_retention_enabled(tui) {
+        let fullscreen = self.side_retention_enabled(tui);
+        if fullscreen || self.scrollback_side_chats_enabled() {
             if self.side_threads.contains_key(&thread_id) {
-                self.sidebar_mut().show(
-                    sidebar::SidebarContent::Chat(thread_id),
-                    sidebar::PaneFocus::Sidebar,
-                );
-            } else if let Some(sidebar::SidebarContent::Chat(child)) = self
-                .sidebar()
-                .and_then(sidebar::SidebarPane::visible_content)
+                self.sidebar_mut().select_chat(thread_id, fullscreen);
+                if !fullscreen {
+                    self.sync_side_thread_ui();
+                }
+            } else if fullscreen
+                && let Some(sidebar::SidebarContent::Chat(child)) = self
+                    .sidebar()
+                    .and_then(sidebar::SidebarPane::visible_content)
             {
                 self.sidebar_mut().show(
                     sidebar::SidebarContent::Chat(child),
@@ -1013,6 +1035,9 @@ impl App {
                 || side_parent(thread_id).is_some_and(|parent| {
                     self.chat_widget.thread_id().and_then(side_parent) == Some(parent)
                 }));
+        let scrollback_side_switch = self.scrollback_side_chats_enabled()
+            && (side_parent(thread_id).is_some()
+                || self.chat_widget.thread_id().and_then(side_parent).is_some());
         self.startup_protected_input_boundary |= docked_resume;
         let mut init = self.chatwidget_init_for_forked_or_resumed_thread(
             tui,
@@ -1081,9 +1106,11 @@ impl App {
         }
         archived_thread::show_cached_read_only_thread(self, thread_id);
         if retain_side_view {
-            // Hold drawing and input through the history events emitted by replay.
             self.chat_widget
                 .run_commit_tick_with_scope(CommitTickScope::Replay);
+        }
+        if retain_side_view || scrollback_side_switch {
+            // Hold input until replayed approvals and questions can be painted.
             self.pending_thread_switch_resets += 1;
             self.app_event_tx
                 .send(AppEvent::SideReplayFinished(thread_id));
@@ -1108,6 +1135,15 @@ impl App {
     }
 
     pub(super) async fn reset_thread_event_state(&mut self) {
+        let removed: Vec<_> = self
+            .side_threads
+            .keys()
+            .copied()
+            .filter(|id| self.abandoned_side_threads.contains(id))
+            .collect();
+        for id in removed {
+            self.discard_thread_local_state(id).await;
+        }
         let voice_owner = self.voice_owner_thread_id();
         let mut previous_pending = std::mem::take(&mut self.pending_app_server_requests);
         // Move retained tasks' approvals to background routing before clearing request bookkeeping.
@@ -1498,19 +1534,30 @@ impl App {
         app_server: &mut AppServerSession,
         session_start_source: Option<ThreadStartSource>,
     ) -> Result<PreparedFreshSession> {
-        let (config, local_settings) =
+        let (config, local_settings, choices) =
             crate::boxed_future!(self.load_new_session_config(app_server))
                 .await
                 .map_err(|err| {
                     color_eyre::eyre::eyre!("Failed to read new session defaults: {err}")
                 })?;
-        let started = crate::boxed_future!(app_server.start_thread_with_session_start_source(
-            &self.local_settings,
-            &config,
+        let saved_cloud_environment = self
+            .preferred_cloud_environment(&local_settings, app_server)
+            .await
+            .map(|environment| (app_server.backend_id(), environment));
+        let cloud_start = match &saved_cloud_environment {
+            Some((_, environment)) => CloudThreadStart::Saved(environment.id.clone()),
+            None => CloudThreadStart::Project(self.backend_preference_context.local_cwd.as_deref()),
+        };
+        let started = crate::boxed_future!(app_server.start_thread_with_environment(
+            crate::session_start::SessionStartConfig {
+                local_settings: &local_settings,
+                config: &config
+            },
+            Some(choices),
             session_start_source,
             /*remote_cwd_override*/ None,
             /*selected_profile*/ None,
-            self.backend_preference_context.local_cwd.as_deref(),
+            cloud_start,
         ))
         .await
         .map_err(|err| {
@@ -1520,6 +1567,7 @@ impl App {
             started,
             config,
             local_settings,
+            saved_cloud_environment,
         })
     }
 
@@ -1599,6 +1647,7 @@ impl App {
             mut started,
             config,
             local_settings,
+            saved_cloud_environment,
         } = prepared;
         if let Err(error) = self
             .backend_registry
@@ -1674,6 +1723,11 @@ impl App {
                 "Failed to attach to fresh app-server thread: {err}"
             ));
         } else {
+            if let Some(environment) = saved_cloud_environment {
+                self.agents_overview
+                    .draft_cloud_environments
+                    .insert(thread_id, environment);
+            }
             if let Some(err) = name_error {
                 self.chat_widget.add_error_message(err);
             }
@@ -1703,7 +1757,7 @@ impl App {
         .await
     }
 
-    async fn drain_outgoing_thread_events(&mut self, reattached: Option<ThreadId>) {
+    pub(super) async fn drain_outgoing_thread_events(&mut self, reattached: Option<ThreadId>) {
         while let Some(receiver) = self.active_thread_rx_mut()
             && let Ok(event) = receiver.try_recv()
         {
@@ -2180,7 +2234,13 @@ impl App {
                 let channel = self.ensure_thread_channel(resumed_thread_id);
                 channel.history_may_be_incomplete = false;
                 channel.recovered_cloud_history = origin == ResumeOrigin::CloudRecovery;
+                if origin == ResumeOrigin::CloudRecovery {
+                    self.chat_widget.thread_stream_disconnected = true;
+                }
                 self.remember_attached_host_project(app_server);
+                if !read_only && self.scrollback_side_chats_enabled() {
+                    self.refresh_saved_chats(app_server, resumed_thread_id);
+                }
                 let resumed_turn_running = !read_only
                     && self
                         .active_turn_id_for_thread(resumed_thread_id)
@@ -2298,24 +2358,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn terminal_thread_read_error_detection_matches_not_loaded_errors() {
-        let err = color_eyre::eyre::eyre!(
-            "thread/read failed during TUI session lookup: thread/read failed: thread not loaded: thr_123"
-        );
-
-        assert!(App::is_terminal_thread_read_error(&err));
-    }
-
-    #[test]
-    fn terminal_thread_read_error_detection_ignores_transient_failures() {
-        let err = color_eyre::eyre::eyre!(
-            "thread/read failed during TUI session lookup: thread/read transport error: broken pipe"
-        );
-
-        assert!(!App::is_terminal_thread_read_error(&err));
-    }
 
     #[test]
     fn closed_state_for_thread_read_error_preserves_live_state_without_cache_on_transient_error() {

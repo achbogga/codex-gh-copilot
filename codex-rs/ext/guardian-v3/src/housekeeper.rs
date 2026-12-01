@@ -1,5 +1,5 @@
 //! Serial routing and description updates over the existing board operations.
-//! Batches keep whole originals within the model's tool-output and context budgets.
+//! Batches keep whole originals within the configured batch limit and model context window.
 //! Progress is process-local. Any error stops the pass; partial writes are not repaired.
 
 use crate::EvidenceCursor;
@@ -10,6 +10,7 @@ use crate::inbox::LiveDelivery;
 use crate::sampling::context_input;
 use anyhow::ensure;
 use codex_core::CodexThread;
+use codex_features::GuardianV3HousekeeperBatchLimit;
 use codex_features::GuardianV3HousekeeperConfigToml;
 use codex_guardian_reviewer::ReviewDeadline;
 use codex_guardian_reviewer::run_before_review_deadline;
@@ -23,6 +24,7 @@ use codex_message_board::SortDirection;
 use codex_message_board::UpsertChannelRequest;
 use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
+use codex_protocol::protocol::TruncationPolicy;
 use codex_utils_string::to_json_string_bounded;
 use serde::Deserialize;
 use serde::Serialize;
@@ -61,8 +63,10 @@ pub struct Housekeeper {
     board: Arc<dyn AgentMessageBoard>,
     owner: ThreadId,
     sampler: HousekeeperSampler,
+    batch_limit: Option<GuardianV3HousekeeperBatchLimit>,
     batch_timeout: Duration,
     stopped: bool,
+    pub(super) shadow_size: Option<crate::shadow_metrics::BoardSize>,
     delivery: Arc<LiveDelivery>,
 }
 
@@ -90,12 +94,14 @@ impl Housekeeper {
                 settings.routing_instructions.as_deref(),
             )
             .await?,
+            batch_limit: settings.batch_limit,
             batch_timeout: settings
                 .batch_timeout_ms
                 .map_or(Duration::from_secs(90), |ms| {
                     Duration::from_millis(u64::from(ms.get()))
                 }),
             stopped: false,
+            shadow_size: None,
             delivery,
         })
     }
@@ -161,7 +167,16 @@ impl Housekeeper {
                     break;
                 }
             }
-            let policy = self.sampler.input_policy();
+            let (token_limit, max_sources) = match self.batch_limit {
+                None => (100_000, pending.len()),
+                Some(GuardianV3HousekeeperBatchLimit::Tokens(limit)) => {
+                    (limit.get() as usize, pending.len())
+                }
+                Some(GuardianV3HousekeeperBatchLimit::Messages(limit)) => {
+                    (self.sampler.input_limit, limit.get() as usize)
+                }
+            };
+            let policy = TruncationPolicy::Tokens(token_limit.min(self.sampler.input_limit));
             let input_budget = policy.byte_budget();
             let empty_input = RoutingInput {
                 catalog: &catalog,
@@ -171,9 +186,15 @@ impl Housekeeper {
             // adds its serialized bytes and, after the first, one separating comma.
             let mut input_bytes = to_json_string_bounded(&empty_input, input_budget)?.len();
             let mut texts = Vec::new();
-            for source in pending {
+            for source in pending.iter().take(max_sources) {
                 // Preserve the existing board's post-size limit, including source metadata.
                 let text = to_json_string_bounded(source, 64 * 1024)?;
+                // Every valid batch must route the first original to at least one channel.
+                if texts.is_empty()
+                    && let Some(size) = self.shadow_size
+                {
+                    size.check_capacity(text.len() as u64)?;
+                }
                 let added_bytes = text.len() + usize::from(!texts.is_empty());
                 if added_bytes > input_budget.saturating_sub(input_bytes) {
                     break;
@@ -183,7 +204,7 @@ impl Housekeeper {
             }
             ensure!(
                 !texts.is_empty(),
-                "housekeeper catalog and original exceed the model's tool-output budget"
+                "housekeeper catalog and original exceed the routing input budget of {input_budget} bytes"
             );
             let (source_count, output, batch) = run_before_review_deadline(
                 deadline,
@@ -221,6 +242,16 @@ impl Housekeeper {
                 valid,
                 "housekeeper returned invalid source routes or descriptions"
             );
+            let next_size = self
+                .shadow_size
+                .map(|size| {
+                    let added = descriptions
+                        .keys()
+                        .filter(|name| !catalog.contains_key(*name))
+                        .count();
+                    size.with_batch(catalog.len() + added, &output.routes, &texts)
+                })
+                .transpose()?;
             for (channel_name, description) in descriptions {
                 if catalog.get(&channel_name).and_then(Option::as_deref)
                     == Some(description.as_str())
@@ -272,6 +303,7 @@ impl Housekeeper {
                 }
                 self.delivery.acknowledge(snapshot, /*count*/ 1)?;
             }
+            self.shadow_size = next_size;
             self.sampler.commit(batch);
             Ok(sources.len())
         };

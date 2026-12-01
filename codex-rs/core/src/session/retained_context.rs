@@ -12,16 +12,23 @@ use std::task::Poll;
 
 use crate::context::ContextualUserFragment;
 use crate::context::UserGoalUpdate;
-use crate::guardian_review::ReviewWrite;
+use crate::context_manager::ContextManager;
 use codex_history::CodexHarnessMetadata;
 use codex_history::ResponseItemEnvelope;
 use codex_history::RetainedContextEvent;
 use codex_history::RetainedUserMessage;
 use codex_history::RolloutItem;
+use codex_history::VerifiedAnswer;
+use codex_history::VerifiedQuestionAnswer;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::request_user_input::RequestUserInputEvent;
+use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_thread_store::PersistContext;
 use codex_utils_output_truncation::TruncationPolicy;
+use futures::FutureExt;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
+use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::task::TaskTracker;
@@ -30,6 +37,65 @@ use tokio_util::task::task_tracker::TaskTrackerToken;
 use super::Session;
 use super::TurnContext;
 use super::thread_settings;
+
+pub(crate) struct PendingUserInput {
+    pub(super) tx_response: oneshot::Sender<AcceptedUserInputResponse>,
+    pub(super) verify_on_accept: Option<RequestUserInputEvent>,
+}
+
+pub(super) struct AcceptedUserInputResponse {
+    pub(super) response: RequestUserInputResponse,
+    /// Order reserved when the host accepts this response.
+    pub(super) acceptance_order: u64,
+    /// Dropping the waiter detaches the session's history append.
+    pub(super) recording: Option<JoinHandle<()>>,
+}
+
+impl AcceptedUserInputResponse {
+    pub(super) fn verified_answer(
+        &self,
+        prompt: Option<RequestUserInputEvent>,
+    ) -> Option<RetainedContextEvent> {
+        let prompt = prompt?;
+        let questions = prompt
+            .questions
+            .into_iter()
+            .filter_map(|question| {
+                let response = self.response.answers.get(&question.id)?;
+                let answers = response
+                    .answers
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|answer| !answer.trim().is_empty())
+                    .collect::<Vec<_>>();
+                if answers.is_empty() {
+                    return None;
+                }
+                let mut question_text = question.question;
+                for option in question
+                    .options
+                    .into_iter()
+                    .flatten()
+                    .filter(|option| response.answers.contains(&option.label))
+                {
+                    question_text.push_str(&format!("\n{}: {}", option.label, option.description));
+                }
+                Some(VerifiedQuestionAnswer {
+                    question: question_text,
+                    answer: answers.join("\n"),
+                })
+            })
+            .collect::<Vec<_>>();
+        (!questions.is_empty()).then_some(RetainedContextEvent::VerifiedAnswer {
+            answer: VerifiedAnswer {
+                turn_id: prompt.turn_id,
+                call_id: prompt.call_id,
+                questions,
+            },
+            acceptance_order: Some(self.acceptance_order),
+        })
+    }
+}
 
 /// Only unrecorded starts need a reservation; abandoned entries expire with the turn.
 #[derive(Default)]
@@ -156,22 +222,78 @@ impl Session {
         pending.clone()
     }
 
-    pub(crate) async fn record_retained_context(&self, mut event: RetainedContextEvent) {
+    pub(crate) async fn record_retained_context(&self, event: RetainedContextEvent) {
+        if let Some(recording) = self.start_retained_context(event).await {
+            let _ = recording.await;
+        }
+    }
+
+    pub(super) async fn start_retained_context(
+        &self,
+        mut event: RetainedContextEvent,
+    ) -> Option<JoinHandle<()>> {
         // Share the checkpoint persistence lock so a fact cannot land on the wrong side
         // of the checkpoint/suffix boundary. Ephemeral threads use the same live state.
-        let _guard = thread_settings::acquire_persistence_lock(self).await;
-        let (recorded, write) = {
+        let guard = thread_settings::acquire_owned_persistence_lock(self).await;
+        let write = {
             let mut state = self.state.lock().await;
-            ReviewWrite::record(
-                self.pending_review_writes.as_deref(),
-                &mut state.history,
-                |history| history.record_retained_context_for_persistence(&mut event),
-            )
+            let (recorded, write) = self.record_review_evidence(&mut state.history, |history| {
+                history.record_retained_context_for_persistence(&mut event)
+            });
+            if !recorded {
+                return None;
+            }
+            write
         };
-        if recorded {
-            self.persist_rollout_items_with_ack(&[RolloutItem::RetainedContext(event)], write)
-                .await;
+        let item = RolloutItem::RetainedContext(event);
+        if let Some(write) = write {
+            return self.start_review_write(vec![item], write, Some(guard));
         }
+        self.persist_rollout_items(&[item]).await;
+        None
+    }
+
+    /// Only opted-in roots retain changed evidence through cancellation.
+    /// Enroll it in the session's shutdown drain before releasing the history lock.
+    pub(super) fn record_review_evidence<T>(
+        &self,
+        history: &mut ContextManager,
+        record: impl FnOnce(&mut ContextManager) -> T,
+    ) -> (T, Option<TaskTrackerToken>) {
+        if !self.preserve_review_writes {
+            return (record(history), None);
+        }
+        let before = history.guardian_revisions();
+        let recorded = record(history);
+        let token = if before != history.guardian_revisions() {
+            self.track_code_mode_message()
+        } else {
+            None
+        };
+        (recorded, token)
+    }
+
+    /// Call before yielding after admission. Start in caller order, then let the
+    /// session finish the append even if the caller drops its join handle.
+    pub(super) fn start_review_write(
+        &self,
+        items: Vec<RolloutItem>,
+        token: TaskTrackerToken,
+        settings: Option<OwnedSemaphorePermit>,
+    ) -> Option<JoinHandle<()>> {
+        let live_thread = self.live_thread().cloned();
+        let runtime = self.services.local_agent_runtime.clone();
+        let thread_id = self.thread_id;
+        let mut append = Box::pin(async move {
+            let _token = token;
+            let _settings = settings;
+            Self::append_rollout_items(live_thread.as_ref(), &runtime, thread_id, &items).await;
+        });
+        // Reserve the writer's queue position even if this poll exhausted its Tokio budget.
+        tokio::task::unconstrained(append.as_mut())
+            .now_or_never()
+            .is_none()
+            .then(|| tokio::spawn(append))
     }
 
     pub(crate) fn track_code_mode_message(&self) -> Option<TaskTrackerToken> {
@@ -228,11 +350,9 @@ impl Session {
                 retained_source: None,
                 acceptance_order: state.history.reserve_input_order(),
             };
-            let (_, write) = ReviewWrite::record(
-                session.pending_review_writes.as_deref(),
-                &mut state.history,
-                |history| history.record_retained_context_for_persistence(&mut event),
-            );
+            state
+                .history
+                .record_retained_context_for_persistence(&mut event);
             let mut pending = session
                 .code_mode_message_tasks
                 .pending_persistence
@@ -240,7 +360,7 @@ impl Session {
                 .unwrap_or_else(PoisonError::into_inner);
             pending.retain(|recording| recording.has_changed().is_ok());
             pending.push(pending_recording);
-            (event, boundary, write)
+            (event, boundary)
         });
         // Poll while still at the confirmed MCP response boundary. A free state lock
         // reserves the order now; a busy lock queues this reservation ahead of a
@@ -253,14 +373,14 @@ impl Session {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .spawn(async move {
-                let (event, _boundary, write) = match reservation {
+                let (event, _boundary) = match reservation {
                     Poll::Ready(reservation) => reservation,
                     Poll::Pending => reserve.await,
                 };
                 let _guard = thread_settings::acquire_persistence_lock(&persistence_session).await;
                 // A distinct delivery still belongs in the rollout when the live window is full.
                 persistence_session
-                    .persist_rollout_items_with_ack(&[RolloutItem::RetainedContext(event)], write)
+                    .persist_rollout_items(&[RolloutItem::RetainedContext(event)])
                     .await;
                 drop(recorded);
             });
