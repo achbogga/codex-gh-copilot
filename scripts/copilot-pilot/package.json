@@ -6,6 +6,6 @@
     "node": ">=22"
   },
   "dependencies": {
-    "@microsoft/copilot-sdk": "2.0.2"
+    "@microsoft/copilot-sdk": "2.0.5"
   }
 }
