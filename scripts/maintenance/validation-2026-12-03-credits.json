@@ -16,11 +16,11 @@
       "native_openai_row_reports_not_applicable": true
     },
     "screen_rollout": {
-      "exact_threads_reloaded": 3,
-      "working_turns_continued": 2,
+      "exact_threads_reloaded": 4,
+      "working_turns_continued": 3,
       "idle_thread_restored_without_work": 1,
       "deferred_with_active_tool_processes": 2,
-      "deferred_with_pending_input": 1,
+      "pending_input_cleared_before_reload": 1,
       "preexisting_goal_identity_state_and_budget_verified": true
     }
   },
