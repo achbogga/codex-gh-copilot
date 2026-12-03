@@ -470,6 +470,19 @@ class ScreenSessionTests(unittest.TestCase):
                     sessions.reload_target(target, {}, Path('/unused'), drain_seconds=0)
                 stuff.assert_not_called()
 
+    def test_idle_only_reload_preserves_a_running_turn(self):
+        target = self.target()
+        with (patch.object(sessions, 'alive', return_value=True),
+              patch.object(sessions, 'verified_thread', return_value=target['thread']),
+              patch.object(sessions, 'goal', return_value=None),
+              patch.object(sessions, 'live_view',
+                           return_value='Working (10s)\n: Ask Codex to do anything\n'),
+              patch.object(sessions, 'stuff') as stuff):
+            with self.assertRaisesRegex(RuntimeError, 'still busy'):
+                sessions.reload_target(target, {}, Path('/unused'),
+                                       drain_seconds=0, interrupt_busy=False)
+            stuff.assert_not_called()
+
     def test_still_running_writer_never_allows_concurrent_resume(self):
         target = self.target()
         with (patch.object(sessions, 'alive', return_value=True),

@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 import signal
 import subprocess
@@ -15,6 +16,10 @@ import time
 
 NANO = 1_000_000_000
 ECHO_WINDOW = 10
+RECEIPT_SCAN_BYTES = 4 * 1024**2
+RECEIPT_LINE_BYTES = 1024
+MAX_SAFE_INTEGER = (1 << 53) - 1
+RECEIPT_ID = re.compile(r'[0-9a-f]{64}')
 FIELDS = ('input_tokens', 'output_tokens', 'cached_input_tokens',
           'cache_write_input_tokens', 'reasoning_output_tokens')
 
@@ -61,6 +66,7 @@ class Billing:
                     input INTEGER, output INTEGER, cached INTEGER, cache_write INTEGER,
                     reasoning INTEGER, nano INTEGER);
                 CREATE INDEX IF NOT EXISTS sdk_signature ON sdk_charges(input,output,cached,at);
+                CREATE TABLE IF NOT EXISTS direct_charges (id TEXT PRIMARY KEY, nano INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS matches (native_id TEXT PRIMARY KEY, sdk_id TEXT UNIQUE NOT NULL);
                 CREATE TABLE IF NOT EXISTS families (root_id TEXT NOT NULL, thread_id TEXT NOT NULL,
                     PRIMARY KEY(root_id,thread_id));
@@ -188,6 +194,51 @@ class Billing:
                 db.execute('insert or replace into sdk_charges values (?,?,?,?,?,?,?,?,?)',
                            (key, model[:128], at, *values))
 
+    def read_direct(self, db):
+        cursor = db.execute("select value from metadata where key='direct_cursor'").fetchone()
+        previous = json.loads(cursor[0]) if cursor else {}
+        try:
+            with (self.directory / 'receipts.jsonl').open('rb') as source:
+                stat = os.fstat(source.fileno())
+                identity = f'{stat.st_dev}:{stat.st_ino}'
+                if previous.get('identity') != identity or previous.get('offset', 0) > stat.st_size:
+                    previous = {}
+                offset = previous.get('offset', 0)
+                source.seek(offset)
+                data = source.read(min(RECEIPT_SCAN_BYTES, stat.st_size - offset))
+        except OSError:
+            # Keep already indexed receipts when the source disappears.
+            db.execute("delete from metadata where key='direct_indexing'")
+            return
+
+        # Writers append one small JSON record with a newline. Leave a partial
+        # tail for the next refresh. Skip corrupt oversized lines across chunks
+        # without retaining their bytes or preventing later receipts from loading.
+        lines = data.split(b'\n')
+        tail = lines.pop()
+        if lines and previous.get('skipping'):
+            lines.pop(0)
+        skipping = (len(tail) > RECEIPT_LINE_BYTES
+                    or (b'\n' not in data and previous.get('skipping', False)))
+        consumed = len(data) if skipping else len(data) - len(tail)
+        for line in lines:
+            if len(line) > RECEIPT_LINE_BYTES:
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            identifier, nano = record.get('id'), record.get('nano')
+            if (isinstance(identifier, str) and RECEIPT_ID.fullmatch(identifier)
+                    and type(nano) is int and 0 <= nano <= MAX_SAFE_INTEGER):
+                db.execute('insert or ignore into direct_charges values (?,?)', (identifier, nano))
+        db.execute("insert or replace into metadata values ('direct_cursor', ?)",
+                   (json.dumps({'identity': identity, 'offset': offset + consumed, 'skipping': skipping}),))
+        db.execute("insert or replace into metadata values ('direct_indexing', ?)",
+                   (str(int(stat.st_size > offset + len(data))),))
+
     def read_native(self, path, thread, born, db, allowance):
         path = Path(path)
         previous = db.execute('select identity,offset,metadata from sources where path=?', (str(path),)).fetchone()
@@ -277,6 +328,7 @@ class Billing:
                 return
             with self.connect() as db:
                 sources = self.register(rows, db)
+                self.read_direct(db)
                 try:
                     self.read_sdk(db)
                     db.execute('insert or replace into metadata values (?,?)', ('sdk_checked_at', str(time.time())))
@@ -322,19 +374,23 @@ class Billing:
         result = {}
         with self.connect() as db:
             checked = db.execute("select value from metadata where key='sdk_checked_at'").fetchone()
-            stale = not checked or not -60 <= time.time() - float(checked[0]) <= 120
-            for root, calls, reported, nano in db.execute('''
-                SELECT f.root_id,count(n.id),count(s.nano),sum(s.nano)
+            sdk_stale = not checked or not -60 <= time.time() - float(checked[0]) <= 120
+            direct_indexing = db.execute("select value from metadata where key='direct_indexing'").fetchone() == ('1',)
+            for root, calls, reported, nano, direct in db.execute('''
+                SELECT f.root_id,count(n.id),count(coalesce(d.nano,s.nano)),sum(coalesce(d.nano,s.nano)),count(d.nano)
                 FROM families f LEFT JOIN native_requests n ON n.thread_id=f.thread_id
                 LEFT JOIN matches m ON m.native_id=n.id LEFT JOIN sdk_charges s ON s.id=m.sdk_id
+                LEFT JOIN direct_charges d ON d.id=n.id
                 GROUP BY f.root_id'''):
                 progress = db.execute('''SELECT count(*),sum(CASE WHEN o.offset<o.size OR o.unreadable=1 THEN 1 ELSE 0 END)
                     FROM sources o JOIN families f ON f.thread_id=o.thread_id WHERE f.root_id=?''', (root,)).fetchone()
                 family = db.execute('select value from metadata where key=?', ('family_incomplete:' + root,)).fetchone()
-                partial = reported < calls or bool(progress[1]) or stale or family == ('1',)
+                stale = sdk_stale and (not calls or direct < calls)
+                indexing = bool(progress[1]) or (direct_indexing and reported < calls)
+                partial = reported < calls or indexing or stale or family == ('1',)
                 result[root] = {'nano_aiu': nano, 'reported_calls': reported, 'native_calls': calls,
                                 'partial': partial, 'source': 'matched-provider-completed-calls',
-                                'text': credit_text(nano, partial), 'indexing': bool(progress[1]),
+                                'text': credit_text(nano, partial), 'indexing': indexing,
                                 'stale': bool(stale)}
         return result
 

@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { listModels, startBridge } from "./bridge.mjs";
+import { billingReceiptFile } from "./billing-receipts.mjs";
 import { codexInvocation } from "./run.mjs";
 import { createSdkTransport } from "./sdk-transport.mjs";
 import { catalogArguments } from "./model-config.mjs";
@@ -95,6 +96,7 @@ async function main() {
       cliPath,
       directory: transportDir,
       diagnosticFile: join(state, "stream-diagnostics.jsonl"),
+      billingReceiptFile,
     });
     const models = await listModels(async () => "sdk-owned", sdk.transport, {
       messages: true,

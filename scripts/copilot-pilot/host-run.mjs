@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { listModels, startBridge } from "./bridge.mjs";
+import { billingReceiptFile } from "./billing-receipts.mjs";
 import { codexInvocation } from "./run.mjs";
 import { createSdkTransport } from "./sdk-transport.mjs";
 import { runUpdate, updateArguments } from "./update-command.mjs";
@@ -85,6 +86,7 @@ export async function runHost({
       cliPath: copilotBin,
       directory: transportDir,
       diagnosticFile: join(state, "stream-diagnostics.jsonl"),
+      billingReceiptFile,
       agentRecoveryFile: join(state, "agent-progress-recovery.json"),
       environment,
     });

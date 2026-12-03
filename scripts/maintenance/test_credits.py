@@ -1,4 +1,5 @@
 import datetime
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -67,6 +68,10 @@ class CreditsTests(unittest.TestCase):
             db.execute('insert into assistant_usage_events values (NULL,?,?,?,?,?,?,?,?,?)',
                        ('sdk-session', model, self.iso(self.at + .02 if at is None else at), *values, nano))
 
+    def receipt(self, thread='root', response='opaque-private', nano=1234567890):
+        identifier = hashlib.sha256(f'{thread}:{response}'.encode()).hexdigest()
+        return json.dumps({'id': identifier, 'nano': nano}).encode() + b'\n'
+
     def refresh(self, rows=None, **kwargs):
         with patch.object(self.billing, 'refresh_account'):
             self.billing.refresh(rows or [self.row], **kwargs)
@@ -93,6 +98,61 @@ class CreditsTests(unittest.TestCase):
         self.assertIsNone(value['nano_aiu'])
         self.assertEqual(value['text'], '-')
         self.assertTrue(value['partial'])
+
+    def test_direct_charge_overrides_legacy_once_including_zero(self):
+        newer = self.at + 30
+        self.append('root', self.native(response='old'), self.native(at=newer))
+        self.sdk_charge(nano=1_000_000_000)
+        self.sdk_charge(at=newer, nano=2_000_000_000)
+        path = self.billing.directory / 'receipts.jsonl'
+        path.write_bytes(self.receipt(nano=0) * 2 + self.receipt(response='unknown-response'))
+        value = self.refresh()
+        self.assertEqual(value['native_calls'], 2)
+        self.assertEqual(value['reported_calls'], 2)
+        self.assertEqual(value['nano_aiu'], 1_000_000_000)
+        self.assertFalse(value['partial'])
+        self.assertNotIn(b'opaque-private', self.billing.database.read_bytes())
+
+    def test_direct_charges_link_subagents_without_legacy_database(self):
+        self.thread('agent', parent='root', source='subagent')
+        self.thread('fork', parent='root')
+        for name in ('root', 'agent', 'fork'):
+            self.append(name, self.native(name))
+        self.sdk.unlink()
+        path = self.billing.directory / 'receipts.jsonl'
+        path.write_bytes(b''.join(self.receipt(thread=name) for name in ('root', 'agent', 'fork')))
+        value = self.refresh()
+        self.assertEqual(value['reported_calls'], 2)
+        self.assertEqual(value['native_calls'], 2)
+        self.assertEqual(value['nano_aiu'], 2469135780)
+        self.assertFalse(value['stale'])
+        self.assertFalse(value['partial'])
+
+    def test_receipt_index_keeps_valid_records_through_corruption_and_replacement(self):
+        self.append('root', self.native(), self.native(response='second'))
+        path = self.billing.directory / 'receipts.jsonl'
+        invalid = [self.receipt(response='second', nano=nano) for nano in (-1, 2**53, True, 0.5)]
+        invalid.append(b'{"id":"raw-provider-id","nano":1}\n')
+        second = self.receipt(response='second', nano=1)
+        path.write_bytes(self.receipt() + b''.join(invalid) + b'x' * 2500 + b'\n' + second[:20])
+        with patch('credits.RECEIPT_SCAN_BYTES', 1100):
+            value = self.refresh()
+            self.assertEqual(value['reported_calls'], 1)
+            self.assertTrue(value['indexing'])
+            for _ in range(4):
+                value = self.refresh()
+                self.assertEqual(value['reported_calls'], 1)
+            self.assertFalse(value['indexing'])
+            self.assertTrue(value['partial'])
+            with path.open('ab') as output:
+                output.write(second[20:])
+            self.assertEqual(self.refresh()['reported_calls'], 2)
+        replacement = path.with_suffix('.replacement')
+        replacement.write_bytes(second + self.receipt(nano=99))
+        replacement.replace(path)
+        self.assertEqual(self.refresh()['nano_aiu'], 1234567891)
+        path.unlink()
+        self.assertEqual(self.refresh()['nano_aiu'], 1234567891)
 
     def test_children_included_but_cli_forks_and_their_agents_excluded(self):
         self.thread('agent', parent='root', source='subagent')

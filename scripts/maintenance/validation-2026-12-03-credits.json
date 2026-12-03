@@ -1,0 +1,31 @@
+{
+  "feature": "cxf top per-session Copilot credits",
+  "validated_on": "2026-12-03",
+  "diagnosis": "The legacy Copilot receipt table stopped receiving charges on 2026-11-09 while native completed-call records continued.",
+  "checks": {
+    "node_bridge_tests": {"passed": 148, "skipped": 31, "failed": 0},
+    "python_maintenance_tests": {"passed": 191, "skipped": 8, "failed": 0},
+    "idle_only_reload_regression": "passed",
+    "live_provider_receipt_indexing_without_legacy_store": {
+      "responses": "GPT-6.2 Sol completed with an exact positive charge",
+      "messages": "Claude Opus 5.5 completed with an exact positive charge"
+    },
+    "live_dashboard_json": {
+      "rows": 7,
+      "reloaded_working_sessions_with_new_receipts": 2,
+      "native_openai_row_reports_not_applicable": true
+    },
+    "screen_rollout": {
+      "exact_threads_reloaded": 3,
+      "working_turns_continued": 2,
+      "idle_thread_restored_without_work": 1,
+      "deferred_with_active_tool_processes": 2,
+      "deferred_with_pending_input": 1,
+      "preexisting_goal_identity_state_and_budget_verified": true
+    }
+  },
+  "reporting_limits": [
+    "Per-session totals include completed calls with real provider receipts. Historical calls with missing receipts remain partial.",
+    "An existing bridge starts writing receipts after an exact-thread reload."
+  ]
+}

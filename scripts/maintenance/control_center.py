@@ -257,7 +257,7 @@ def public_rows(rows):
 
 
 TABLE_HEADER = f'{"SCREEN":21} {"STATE":11} {"AI CREDITS*":13} {"CONTEXT USED":19} {"MODEL / EFFORT":24} {"LAST TOOL":9} WATCH'
-CREDIT_LEGEND = '* Lifetime matched completed-call credits, including subagents; + incomplete history. Seat budget is for its billing period.'
+CREDIT_LEGEND = '* Credits cover completed calls and subagents. + partial history, - unknown. Seat budget covers its billing period.'
 
 
 def table_row(row):
@@ -474,10 +474,14 @@ def interactive(window, args):
                 completion = row['evidence'].get('completion') or {}
                 draw_line(window, y + 4, ' Last failure: ' + str(completion.get('failure_code') or ('unclassified rejection' if completion.get('failed') else 'none')))
                 credits = row.get('copilot_credits', {})
-                detail = (f' Copilot AI credits: {credits.get("text", "-")} | '
-                          f'{credits.get("reported_calls", 0)}/{credits.get("native_calls", 0)} completed calls linked'
-                          + (' | indexing history' if credits.get('indexing') else '')
-                          + (' | STALE receipts' if credits.get('stale') else ''))
+                amount = credits.get('text', '-')
+                detail = ' Copilot AI credits: ' + ('unknown' if amount == '-' else amount)
+                if row.get('backend') == 'copilot':
+                    detail += f' | {credits.get("reported_calls", 0)}/{credits.get("native_calls", 0)} calls with receipts'
+                    if credits.get('indexing'):
+                        detail += ' | indexing history'
+                    if credits.get('stale'):
+                        detail += ' | STALE receipts'
                 draw_line(window, y + 5, detail)
                 evidence = row['evidence']
                 used, capacity = evidence.get('context_tokens'), evidence.get('context_window')
@@ -495,7 +499,7 @@ def interactive(window, args):
                             draw_line(window, y + 1 + index, ' ' + line)
                     except Exception as error:
                         draw_line(window, y + 1, ' Preview unavailable: ' + type(error).__name__)
-            draw_line(window, height - 5, ' Credits*: matched completed calls + subagents; + incomplete history.')
+            draw_line(window, height - 5, ' Credits*  + partial history, - unknown, n/a non-Copilot')
             draw_line(window, height - 4, (' Filter: ' + query + '_' if editing else ' ' + message), curses.A_BOLD)
             draw_line(window, height - 3, ' Arrows/jk select  / filter  Space freeze  v preview  '
                       + ('' if args.read_only else 'Enter attach  ') + 'q quit')

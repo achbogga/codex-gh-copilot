@@ -375,7 +375,7 @@ def pause_idle_goal(target, state, before):
     raise RuntimeError('Native idle-goal pause was not confirmed; reload deferred.')
 
 
-def reload_target(target, config, state, drain_seconds=45, continuation=None):
+def reload_target(target, config, state, drain_seconds=45, continuation=None, *, interrupt_busy=True):
     if not alive(target):
         raise RuntimeError('The inventoried native process changed; reinventory before restarting.')
     home = Path(target['home'])
@@ -401,6 +401,8 @@ def reload_target(target, config, state, drain_seconds=45, continuation=None):
            for key in ('goal_id', 'status')):
         raise RuntimeError('Native goal changed while waiting; reload deferred without interruption.')
     if busy(text):
+        if pending_input(text) or not interrupt_busy:
+            raise RuntimeError('Screen is still busy or has pending input; reload deferred.')
         # An explicit update/reload request authorizes a native turn interrupt.
         # Wait for Codex to save the interruption before quitting its process.
         stuff(target, '\x1b')
@@ -569,6 +571,7 @@ def main():
     parser.add_argument('--config', type=Path, required=True)
     parser.add_argument('--state-dir', type=Path, required=True)
     parser.add_argument('--apply', action='store_true')
+    parser.add_argument('--idle-only', action='store_true', help='Defer reload if a turn stays busy.')
     parser.add_argument('--only', help='Exact Screen name or suffix to reload.')
     parser.add_argument('--controller-thread', default=os.environ.get('CODEX_THREAD_ID'))
     parser.add_argument('--wait-controller-idle', action='store_true')
@@ -618,7 +621,9 @@ def main():
                     continue
             try:
                 config = json.loads(args.config.read_text())
-                result = reload_target(target, config, args.state_dir, continuation=args.continuation if target['controller'] else None)
+                result = reload_target(target, config, args.state_dir,
+                                       continuation=args.continuation if target['controller'] else None,
+                                       interrupt_busy=not args.idle_only)
             except Exception as error:
                 result = {'screen': target['screen'], 'thread_id': target['thread']['id'],
                           'status': 'reload-failed', 'reason': str(error) if type(error) is RuntimeError else type(error).__name__}

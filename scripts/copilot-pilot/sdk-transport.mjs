@@ -18,6 +18,7 @@ import {
 import { messagesResponse } from "./anthropic-stream.mjs";
 import { responsesResponse } from "./responses-stream.mjs";
 import { appendDiagnostic } from "./diagnostics.mjs";
+import { saveBillingReceipt } from "./billing-receipts.mjs";
 import { runtimeAcknowledgement } from "./runtime-ack.mjs";
 import {
   restoreModelState,
@@ -55,6 +56,7 @@ export async function createSdkTransport({
   Client = CopilotClient,
   forward = fetch,
   diagnosticFile,
+  billingReceiptFile,
   agentRecoveryFile,
 } = {}) {
   if (environment.NODE_TLS_REJECT_UNAUTHORIZED === "0")
@@ -196,12 +198,18 @@ export async function createSdkTransport({
           { status: response.status, headers: response.headers },
         );
       }
+      const recordReceipt = (id, nano) =>
+        saveBillingReceipt(
+          billingReceiptFile, job.init.nativeThreadId, id, nano, diagnose,
+        );
       if (job.messages) {
         if (!response.ok) {
           job.respond(response);
           throw new Error("Copilot Anthropic request denied.");
         }
         const translated = messagesResponse(response, job.messages, {
+          onCompleted: (message) =>
+            recordReceipt(message.id, message.copilot_usage?.total_nano_aiu),
           onDiagnostic: (details) =>
             diagnose({
               ...details,
@@ -257,6 +265,12 @@ export async function createSdkTransport({
       const completion = observed.completion.then((completed) => {
         if (!completed)
           throw new Error("Copilot Responses stream did not complete.");
+        if (completed.type === "response.completed")
+          recordReceipt(
+            completed.response?.id,
+            completed.copilot_usage?.total_nano_aiu ??
+              completed.response?.copilot_usage?.total_nano_aiu,
+          );
         job.completed = true;
         // Internal acknowledgement prevents the SDK from executing Codex's tools.
         // Preserve real token/billing accounting; this is never returned to Codex.

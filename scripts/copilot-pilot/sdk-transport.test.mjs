@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSdkTransport } from "./sdk-transport.mjs";
@@ -273,6 +274,7 @@ async function fixture(
   const sdk = await createSdkTransport({
     Client,
     diagnosticFile,
+    billingReceiptFile: failure.billingReceiptFile,
     forward: async (request) => {
       if (request.method === "GET") return Response.json(catalog);
       requests.push({
@@ -1047,6 +1049,69 @@ test("SDK transports native tool events unchanged and acknowledges without an in
       copilot_usage: completed.copilot_usage,
     },
   ]);
+});
+
+test("SDK saves exact completed-call receipts across both protocols and session cleanup", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "cxf-billing-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const billingReceiptFile = join(dir, "billing", "receipts.jsonl");
+  const threadId = "01900000-0000-7000-8000-000000000001";
+  const cases = [
+    { id: "resp-root", charge: 123, protocol: "responses", location: "event" },
+    { id: "resp-nested", charge: 0, protocol: "responses", location: "response" },
+    { id: "resp-unknown", protocol: "responses" },
+    { id: "msg-translated", charge: 456, protocol: "messages" },
+  ];
+  for (const { id, charge, protocol, location } of cases) {
+    const messages = protocol === "messages";
+    const accounting = { copilot_usage: { total_nano_aiu: charge } };
+    const events = messages
+      ? [
+          { type: "message_start", message: { id, usage: { input_tokens: 4 } } },
+          { type: "message_delta", delta: { stop_reason: "end_turn" },
+            usage: { output_tokens: 2 }, ...accounting },
+          { type: "message_stop" },
+        ]
+      : [{
+          type: "response.completed",
+          ...(location === "event" ? accounting : {}),
+          response: {
+            id, output: [], usage: { input_tokens: 4, output_tokens: 2 },
+            ...(location === "response" ? accounting : {}),
+          },
+        }];
+    const sdk = await fixture(
+      t,
+      () => new Response(
+        events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+        { headers: { "content-type": "text/event-stream" } },
+      ),
+      false, messages, undefined, "test-model", undefined, undefined,
+      { billingReceiptFile },
+    );
+    const request = init(new AbortController().signal);
+    if (messages)
+      request.body = JSON.stringify({
+        model: "claude-opus-5.5",
+        input: "synthetic",
+      });
+    request.nativeThreadId = threadId;
+    assert.match(
+      await (await sdk.transport("https://api.githubcopilot.com/responses", request)).text(),
+      /response\.completed/,
+    );
+    await sdk.close();
+    assert.deepEqual(sdk.deletedSessions, ["test-session"]);
+  }
+  const { mode } = await stat(billingReceiptFile);
+  assert.equal(mode & 0o777, 0o600);
+  assert.deepEqual(
+    (await readFile(billingReceiptFile, "utf8")).trim().split("\n").map(JSON.parse),
+    cases.filter(({ charge }) => charge !== undefined).map(({ id, charge }) => ({
+      id: createHash("sha256").update(`${threadId}:${id}`).digest("hex"),
+      nano: charge,
+    })),
+  );
 });
 
 test("SDK preserves accounting when Codex stops reading after real completion", async (t) => {

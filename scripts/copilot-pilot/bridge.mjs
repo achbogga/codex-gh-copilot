@@ -4,6 +4,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { usesMessages } from "./anthropic-request.mjs";
 import { encryptedAgentError } from "./agent-messages.mjs";
+import { nativeThreadId } from "./billing-receipts.mjs";
 import {
   httpFailure,
   requestError,
@@ -195,6 +196,8 @@ export async function startBridge({
         );
       const result = await transport(`${upstream}/responses`, {
         requestId,
+        // Local attribution only. The SDK creates its own upstream headers.
+        nativeThreadId: nativeThreadId(request.headers["thread-id"]),
         method: "POST",
         headers: {
           ...headers(await getToken()),

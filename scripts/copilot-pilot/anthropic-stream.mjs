@@ -11,7 +11,7 @@ const refusalCategories = new Set([
   "general_harms",
 ]);
 
-export function messagesResponse(response, request, { onDiagnostic } = {}) {
+export function messagesResponse(response, request, { onDiagnostic, onCompleted } = {}) {
   const finished = Promise.withResolvers();
   const started = Promise.withResolvers();
   const encode = (event) => Buffer.from(`data: ${JSON.stringify(event)}\n\n`);
@@ -235,6 +235,7 @@ export function messagesResponse(response, request, { onDiagnostic } = {}) {
               });
               return;
             }
+            onCompleted?.(message);
             yield event("response.completed", { response: completed });
             return; // message_stop is terminal; EOF and DONE trailers are optional.
           }
